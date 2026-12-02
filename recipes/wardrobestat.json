@@ -1,0 +1,13 @@
+{
+  "summary": "WardrobeStat 用穿搭图文记录场景、天气和搭配，支持查看笔记详情、创建穿搭记录和录制语音备忘。截图使用应用内置的五条穿搭样例。",
+  "setup": [
+    {"kind":"tap_if_present","label":"I agree to the Privacy Policy and Terms of Use"},
+    {"kind":"tap_if_present","label":"Continue"}
+  ],
+  "targets": [
+    {"id":"log","title":"穿搭日志","ready":"Client meetings downtown","evidence":"lib/screens/log/log_screen.dart","steps":[]},
+    {"id":"detail","title":"搭配详情","ready":"Tags","evidence":"lib/screens/log/note_detail_screen.dart","steps":[{"kind":"tap","label":"Client meetings downtown"}]},
+    {"id":"create","title":"创建穿搭记录","ready":"Import from Photos","evidence":"lib/screens/log/add_note_screen.dart","steps":[{"kind":"back"},{"kind":"tap","label":"New note"},{"kind":"tap","label":"Work"},{"kind":"tap","label":"Outerwear"},{"kind":"tap","label":"Shoes"}]},
+    {"id":"voice","title":"语音备忘回放","ready":"Play","evidence":"lib/screens/toolkit/toolkit_voice_note_section.dart","steps":[{"kind":"back"},{"kind":"tap","label":"Toolkit"}]}
+  ]
+}

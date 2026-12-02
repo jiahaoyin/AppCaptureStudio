@@ -1,0 +1,13 @@
+{
+  "commit": "a500c0b645e2b4f826b92a58288f5872b4baed0b",
+  "recipe": {
+    "summary": "导入承载照片，在基础信息页填写文字，滑动到第三页核对亮度设置并保存本地作品。",
+    "targets": [
+      {"id":"home-local-gallery","title":"主页与本地入口","evidence":"lib/main.dart","ready":["Hide Text","My Artworks","All operations are local, no data uploaded"]},
+      {"id":"select-photo","title":"选择承载照片","evidence":"lib/pages/ste1234go_tupian_xuanze_ye.dart","ready":["Select Image","Photo Library"],"steps":[{"kind":"tap","label":"Hide Text"}]},
+      {"id":"compose-hidden-text","title":"填写隐藏文字","evidence":"lib/pages/ste2345go_neirong_shuru_ye.dart","ready":["Title","Hidden Text"],"steps":[{"kind":"tap","label":"Photo Library"},{"kind":"pick_image","label":"$first_photo"}]},
+      {"id":"brightness-settings","title":"解锁亮度与预览设置","evidence":"lib/pages/ste2345go_neirong_shuru_ye.dart","ready":["Unlock Brightness","Preview Brightness"],"steps":[{"kind":"fill","label":"Enter artwork title","value":"Sunset Pier Note"},{"kind":"hide_keyboard"},{"kind":"swipe","label":"up"},{"kind":"fill","label":"Enter text to hide","value":"Golden light over the pier"},{"kind":"hide_keyboard"},{"kind":"swipe","label":"lower-left"},{"kind":"swipe","label":"lower-left"}]},
+      {"id":"save-result-preview","title":"本地作品保存与预览","evidence":"lib/pages/steggo_save_result_page.dart","ready":"Artwork Saved!","steps":[{"kind":"swipe","label":"up"},{"kind":"tap","label":"Save Artwork"}]}
+    ]
+  }
+}

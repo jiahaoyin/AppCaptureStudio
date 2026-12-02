@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Android Capture Studio</title>
+    <script src="/appearance.js"></script>
+    <link rel="stylesheet" href="/style.css" />
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <header class="site-bar">
+      <a class="brand" href="#overview">Android Capture Studio</a
+      ><button id="theme-switch" type="button">切换主题</button>
+    </header>
+    <div class="workspace-bar">
+      <nav aria-label="工作站导航"></nav>
+      <div id="page-actions"></div>
+    </div>
+    <main id="content" aria-live="off"></main>
+    <dialog id="modal">
+      <div class="dialog-bar">
+        <h2 id="modal-title"></h2>
+        <button type="button" class="icon-btn" aria-label="关闭" id="close">
+          ×
+        </button>
+      </div>
+      <div id="modal-body"></div>
+    </dialog>
+    <dialog id="image-preview" aria-label="图片预览">
+      <button
+        type="button"
+        class="preview-close"
+        aria-label="关闭预览"
+        autofocus
+      >
+        ×
+      </button>
+      <button type="button" class="preview-prev" aria-label="上一张">‹</button>
+      <div class="preview-frame">
+        <img id="preview-image" alt="" hidden />
+        <p id="preview-status" role="status"></p>
+      </div>
+      <button type="button" class="preview-next" aria-label="下一张">›</button>
+      <div class="preview-caption">
+        <span id="preview-position" class="mono"></span>
+        <span id="preview-title" aria-live="polite"></span>
+        <label id="preview-selection" class="check">
+          <input type="checkbox" id="preview-select" /> 选中此图
+        </label>
+      </div>
+    </dialog>
+    <div id="toast" role="status"></div>
+  </body>
+</html>

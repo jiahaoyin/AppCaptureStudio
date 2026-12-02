@@ -1,0 +1,21 @@
+{
+  "commit": "ff5c6f0b51b25a7bfcb24b80f3208b064a35f625",
+  "resources": [
+    {
+      "name": "txtart_sunlit_storefront.png",
+      "kind": "illustration",
+      "source": "",
+      "text": "Vertical 3:4 editorial travel photograph of a mint-green bicycle with a wicker basket leaning against a peach stucco storefront in bright afternoon sunlight, terracotta pots and soft geometric shadows at the bottom of the frame, clean open pastel wall in the upper half for a later art-text overlay, crisp natural film colors, realistic materials, no signage, logos, typography, watermarks, or people",
+      "delivery": "gallery"
+    }
+  ],
+  "recipe": {
+    "summary": "采集艺术字工具首页、文字编辑以及两张不同原图的成品预览。",
+    "targets": [
+      {"id":"home-entry","title":"首页取图入口","evidence":"lib/txtview3826shouye3847TxtArt.dart","ready":["Add Art Text to Your Photos","My Works"]},
+      {"id":"art-text-editor","title":"艺术字编辑器","evidence":"lib/txtview6826bianji7291TxtArt.dart","ready":["Text","Style","Color","Layout"],"steps":[{"kind":"tap","label":"Album"},{"kind":"pick_image","label":"$first_photo"},{"kind":"fill","label":"Enter your art text...","value":"Dream Big"}]},
+      {"id":"save-preview","title":"霓虹墙面作品预览","evidence":"lib/txtview7826yulan8374TxtArt.dart","ready":["Edit","Save to Album"],"steps":[{"kind":"tap","label":"Next"}]},
+      {"id":"second-photo-preview","title":"日光街景作品预览","evidence":"lib/txtview7826yulan8374TxtArt.dart","ready":["Edit","Save to Album"],"steps":[{"kind":"tap","label":"Edit"},{"kind":"tap","label":"Back"},{"kind":"tap","label":"Album"},{"kind":"pick_image","label":"txtart_sunlit_storefront.png"},{"kind":"fill","label":"Enter your art text...","value":"Sunday Ride"},{"kind":"hide_keyboard"},{"kind":"tap","label":"Next"}]}
+    ]
+  }
+}

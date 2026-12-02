@@ -1,0 +1,12 @@
+{
+  "commit": "5e14087e321fecad958275c65cab61f72bac9912",
+  "recipe": {
+    "summary": "采集网格设置和作品列表，从相册导入批次照片，并检查已加载的拼图。",
+    "targets": [
+      {"id":"home","title":"首页与网格设置","evidence":"lib/views/ninsho3847uyeninegrid.dart","ready":["NineGrid","Grid Size","New Puzzle"]},
+      {"id":"my-works","title":"拼图作品列表","evidence":"lib/views/ninzuol3847ieyeninegrid.dart","ready":["My Works","No works yet"],"steps":[{"kind":"tap","label":"My Works"}]},
+      {"id":"image-source","title":"选择照片来源","evidence":"lib/views/ninsho3847uyeninegrid.dart","ready":["Select Image Source","Camera","Gallery"],"steps":[{"kind":"back"},{"kind":"tap","label":"New Puzzle"}]},
+      {"id":"puzzle-playing","title":"照片拼图游玩","evidence":"lib/views/ninpi3847nyeninegrid.dart","ready":["Puzzle","Moves","Status"],"steps":[{"kind":"tap","label":"Gallery"},{"kind":"pick_image","label":"$first_photo"}]}
+    ]
+  }
+}

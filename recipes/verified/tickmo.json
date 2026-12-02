@@ -1,0 +1,12 @@
+{
+  "commit": "e8036e63db3ee1fdd82f5a0c285199b7ea6ad9ac",
+  "recipe": {
+    "summary": "进入票根收藏，依次查看添加表单、照片来源和导入后的票根草稿。",
+    "targets": [
+      {"id":"ticket-collection","title":"票根收藏","evidence":"lib/page@collection@tickmo/list_page_tickmo.dart","ready":["All","Movie"]},
+      {"id":"add-ticket-entry","title":"新增票根表单","evidence":"lib/page@collection@tickmo/add_page_tickmo.dart","ready":["Add Ticket","Add"],"steps":[{"kind":"tap","label":"icon:add"}]},
+      {"id":"ticket-photo-source","title":"票根照片来源","evidence":"lib/page@collection@tickmo/add_page_tickmo.dart","ready":["Take Photo","Choose from Gallery"],"steps":[{"kind":"tap","label":"icon:add_photo_alternate_outlined"}]},
+      {"id":"import-photo-and-tag","title":"票根照片与电影标签","evidence":"lib/page@collection@tickmo/add_page_tickmo.dart","ready":["Add Ticket","Images (1/4)"],"steps":[{"kind":"tap","label":"Choose from Gallery"},{"kind":"pick_image","label":"$first_photo"}]}
+    ]
+  }
+}

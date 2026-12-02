@@ -1,0 +1,12 @@
+{
+  "commit": "45db77dd37f789a4db45352e5a98cbfb109d3718",
+  "recipe": {
+    "summary": "从乡村旅行时间线打开照片来源，导入批次原图并展示新记录和自定义标签。",
+    "targets": [
+      {"id":"empty-timeline","title":"乡村旅行时间线","evidence":"lib/Vishi823tuVillageSnap/Vishou421yeVillageSnap.dart","ready":["VillageSnap","Create Rural Travel Record"]},
+      {"id":"add-chooser","title":"拍照或相册选择面板","evidence":"lib/Vishi823tuVillageSnap/Vishou421yeVillageSnap.dart","ready":["Take Photo","Choose from Album"],"steps":[{"kind":"tap","label":"icon:add"}]},
+      {"id":"import-photo-editor","title":"相册原图与新建记录","evidence":"lib/Vishi823tuVillageSnap/Vifa856buyeVillageSnap.dart","ready":"New Record","steps":[{"kind":"tap","label":"Choose from Album"},{"kind":"pick_image","label":"$first_photo"}]},
+      {"id":"custom-tag-dialog","title":"自定义旅行标签","evidence":"lib/Vishi823tuVillageSnap/Vifa856buyeVillageSnap.dart","ready":["Add Tag","Confirm"],"steps":[{"kind":"tap","label":"Add Custom Tag"}]}
+    ]
+  }
+}
