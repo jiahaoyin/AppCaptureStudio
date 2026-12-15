@@ -1,0 +1,125 @@
+{
+  "commit": "7afb5b982eb5c4b5a60fefa79cd3442a1067743e",
+  "recipe": {
+    "summary": "按底栏顺序采集 Feed、Prep Window、Plans 和 Profile。",
+    "entry_ready": [
+      "key:main-shell"
+    ],
+    "entry_excludes": [
+      "First Launch",
+      "Before you continue, please review the legal documents for BrunchCircle.",
+      "feed-loading",
+      "plans-loading",
+      "prep-loading"
+    ],
+    "startup_steps": [
+      {
+        "kind": "tap",
+        "label": "I Agree and Continue",
+        "before": [
+          "First Launch",
+          "Before you continue, please review the legal documents for BrunchCircle."
+        ],
+        "expect": [
+          "key:main-shell"
+        ],
+        "source_ref": "source:lib/brunchcircle_craft@circle/brunchcircle_legal_dialog@circle.dart:412:34"
+      }
+    ],
+    "targets": [
+      {
+        "id": "feed",
+        "title": "Feed",
+        "evidence": "lib/brunchcircle_scene@circle/brunchcircle_feed_page@circle.dart",
+        "ready": [
+          "widget:brunchcircle_feed_page_circle",
+          "Feed"
+        ],
+        "skip_steps_if_ready": true,
+        "steps": [
+          {
+            "kind": "tap",
+            "label": "icon:home_outlined",
+            "within": "DotNavigationBar",
+            "before": ["key:main-shell"],
+            "expect": ["widget:brunchcircle_feed_page_circle", "Feed"]
+          }
+        ]
+      },
+      {
+        "id": "prep",
+        "title": "Prep Window",
+        "evidence": "lib/brunchcircle_scene@circle/brunchcircle_prep_page@circle.dart",
+        "ready": [
+          "widget:brunchcircle_prep_page_circle",
+          "Prep Window"
+        ],
+        "steps": [
+          {
+            "kind": "tap",
+            "label": "icon:schedule_outlined",
+            "before": [
+              "widget:brunchcircle_feed_page_circle",
+              "Feed"
+            ],
+            "expect": [
+              "widget:brunchcircle_prep_page_circle",
+              "Prep Window"
+            ],
+            "within": "DotNavigationBar"
+          }
+        ]
+      },
+      {
+        "id": "plans",
+        "title": "Plans",
+        "evidence": "lib/brunchcircle_scene@circle/brunchcircle_plans_page@circle.dart",
+        "ready": [
+          "widget:brunchcircle_plans_page_circle",
+          "Plans",
+          "Saved Ideas"
+        ],
+        "demo_ready": ["Night-Before Linen Layout"],
+        "steps": [
+          {
+            "kind": "tap",
+            "label": "icon:collections_bookmark_outlined",
+            "before": [
+              "widget:brunchcircle_prep_page_circle",
+              "Prep Window"
+            ],
+            "expect": [
+              "widget:brunchcircle_plans_page_circle",
+              "Plans"
+            ],
+            "within": "DotNavigationBar"
+          }
+        ]
+      },
+      {
+        "id": "profile",
+        "title": "Profile",
+        "evidence": "lib/brunchcircle_scene@circle/brunchcircle_profile_page@circle.dart",
+        "ready": [
+          "widget:brunchcircle_profile_page_circle",
+          "Profile"
+        ],
+        "steps": [
+          {
+            "kind": "tap",
+            "label": "icon:person_outline_rounded",
+            "before": [
+              "widget:brunchcircle_plans_page_circle",
+              "Plans"
+            ],
+            "expect": [
+              "widget:brunchcircle_profile_page_circle",
+              "Profile"
+            ],
+            "within": "DotNavigationBar"
+          }
+        ]
+      }
+    ]
+  }
+}

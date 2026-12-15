@@ -8,21 +8,29 @@ import sqlite3
 import threading
 import uuid
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .build import CAPTURE_FLUTTER_VERSION, PROBE_SIGNATURE, flutter_path, identify, produce, restore, source_info
-from . import capture, recovery
+from .build import (CAPTURE_FLUTTER_VERSION, FLUTTER_BUILD_COMPATIBILITY, PROBE_SIGNATURE,
+                    flutter_path, identify, produce, restore, source_info)
+from . import agent, capture, preferences, recovery
+from .analysis_evidence import save_failure_frame, source_link
 from .capture import Device
 from .common import DATA, ROOT, read, save, sha
 from .models import Recipe, feedback_target
-from .source_patches import FRAMEIT_SPLASH, HUEFIX_EDITOR, JOINPIX_ENTRY, JOVELLE_ROOT, PAWPAL_APP, TICKMO_HOME, source_patch
+from .source_patches import (FRAMEIT_SPLASH, HUEFIX_EDITOR, JOINPIX_ENTRY, JOVELLE_ROOT, PAWPAL_APP,
+                             TICKMO_HOME, capture_source_patch, source_patch)
 from .gallery import PickerError
 
 mutex = threading.RLock()
 wake = threading.Event()
+build_lock = threading.Lock()
+device_lock = threading.Lock()
 logger = logging.getLogger(__name__)
+REPAIR_LIMIT = 3
+CAPTURE_EXECUTOR_VERSION = 12
 MAX_RESTARTS = 2
 PAGE_RETRY_RESERVATION_SECONDS = 10
 
@@ -61,6 +69,10 @@ def init():
                   job TEXT PRIMARY KEY, attempt INTEGER NOT NULL DEFAULT 0,
                   "limit" INTEGER NOT NULL DEFAULT 0, interruptions INTEGER NOT NULL DEFAULT 0,
                   category TEXT, stage TEXT, message TEXT, retry_at TEXT)""")
+        agent.init(c)
+        agent.interrupt(c)
+        for row in c.execute("SELECT id FROM jobs WHERE state='cancelling'").fetchall():
+            _finish_cancellation(c, row["id"])
         interrupted = c.execute("""
             SELECT j.id, j.operation, r.interruptions
             FROM jobs j LEFT JOIN job_recovery r ON j.id=r.job WHERE j.state='running'
@@ -137,29 +149,60 @@ def put_project(model, key=None):
 
 def enqueue(batch):
     keys = list(dict.fromkeys(batch.projects))
-    result = []
-    if batch.whitepack_batch:
+    if not keys:
+        return []
+    from .avd import device_targets
+
+    targets = device_targets(batch.serials or [batch.serial])
+    if batch.whitepack_batch or batch.whitepack_batch_id:
         from .fusion import catalog
-        catalog(fresh=True)
+        snapshot = catalog(fresh=True)
+        if batch.whitepack_batch_id:
+            scope = next((item for item in snapshot["batch_scopes"] if item["id"] == batch.whitepack_batch_id), None)
+            if scope is None:
+                raise ValueError("所选白包批次已变化，请刷新平台")
+            batch_label = f"{scope['group']} / {scope['name']}"
+        else:
+            batch_label = batch.whitepack_batch
     with db() as c:
+        projects = []
         for key in keys:
             row = c.execute("SELECT config FROM projects WHERE id=?", (key,)).fetchone()
             if not row:
                 raise ValueError("项目不存在，请刷新项目库")
-            config = json.loads(row[0])
-            initial_state,note = "queued","等待执行"
-            try:
-                config = inputs(config)
-                if batch.whitepack_batch and batch.whitepack_batch not in config.get('platform',{}).get('record',{}).get('batches',[]):
-                    raise ValueError("应用已移出所选白包批次，请刷新平台")
-            except (ValueError,OSError) as exc:
-                initial_state,note = "failed",str(exc)
-            if batch.whitepack_batch:config['whitepack_batch']=batch.whitepack_batch
+            projects.append(json.loads(row[0]))
+
+    def resolve(config):
+        try:
+            config = inputs(config)
+            record = config.get("platform", {}).get("record", {})
+            selected = batch.whitepack_batch_id or batch.whitepack_batch
+            membership_field = "batch_ids" if batch.whitepack_batch_id else "batches"
+            if selected and selected not in record.get(membership_field, []):
+                raise ValueError("应用已移出所选白包批次，请刷新平台")
+            return config, "queued", "等待执行"
+        except (ValueError, OSError) as exc:
+            return config, "failed", str(exc)
+
+    # Git and LogoGen reads can take seconds. Finish them before opening a write transaction.
+    with ThreadPoolExecutor(max_workers=min(4, len(projects))) as preparation:
+        resolved = list(preparation.map(resolve, projects))
+    result = []
+    with db() as c:
+        device_index = 0
+        for key, (config, initial_state, note) in zip(keys, resolved):
+            if batch.whitepack_batch or batch.whitepack_batch_id:
+                config["whitepack_batch"] = batch_label
+            if batch.whitepack_batch_id:
+                config["whitepack_batch_id"] = batch.whitepack_batch_id
             config["rebuild"] = batch.rebuild
             stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
             job_id = stamp + "-" + uuid.uuid4().hex[:8]
+            target = targets[device_index % len(targets)]
+            if initial_state == "queued":
+                device_index += 1
             c.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?)",
-                      (job_id,key,config["name"],initial_state,note,now(),json.dumps(config),"auto",batch.serial))
+                      (job_id,key,config["name"],initial_state,note,now(),json.dumps(config),"auto",target))
             record_event(c, job_id, initial_state, note, "queue")
             result.append(job_id)
     wake.set()
@@ -190,14 +233,58 @@ def record_event(conn, job_id, state, note, stage=None):
     if (previous["stage"], previous["state"], previous["message"]) != (stage, state, note):
         conn.execute("INSERT INTO job_events(job,at,stage,state,message) VALUES (?,?,?,?,?)",
                      (job_id, now(), stage, state, note))
+        job = conn.execute("SELECT project,config FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if job and json.loads(job["config"]).get("fusion_id"):
+            agent.production_event(conn, job["project"], job_id, stage, state, note)
     conn.execute("UPDATE jobs SET state=?,note=? WHERE id=?", (state,note,job_id))
+
+
+class JobCancelled(Exception):
+    pass
+
+
+def _finish_cancellation(conn, job_id):
+    conn.execute("DELETE FROM job_recovery WHERE job=?", (job_id,))
+    record_event(conn, job_id, "cancelled", "任务已取消")
+
+
+def cancel(job_id):
+    with mutex, db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT state FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if not row:
+            raise ValueError("任务不存在")
+        state = row["state"]
+        if state in {"cancelling", "cancelled"}:
+            return state
+        if state == "running":
+            state = "cancelling"
+            record_event(conn, job_id, state, "取消请求已收到，当前操作结束后停止")
+        elif state in {"queued", "waiting"}:
+            state = "cancelled"
+            _finish_cancellation(conn, job_id)
+        else:
+            raise ValueError("任务已经结束，刷新后查看结果")
+    wake.set()
+    return state
 
 
 def mark(job_id, state, note, stage=None):
     with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        row = c.execute("SELECT state FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if row and row["state"] in {"cancelled", "cancelling"}:
+            raise JobCancelled(job_id)
         record_event(c, job_id, state, note, stage)
         if state in {"attention", "review", "ready", "delivered"}:
             c.execute("DELETE FROM job_recovery WHERE job=?", (job_id,))
+
+
+def check_cancelled(job_id):
+    with db() as c:
+        row = c.execute("SELECT state FROM jobs WHERE id=?", (job_id,)).fetchone()
+    if row and row["state"] in {"cancelled", "cancelling"}:
+        raise JobCancelled(job_id)
 
 
 def job_events(job_id):
@@ -219,19 +306,28 @@ def shots(base):
 
 
 def is_feedback(item):
+    if item.get("device_verified") is True:
+        return False
     return feedback_target(item.get("id") or item.get("target", ""), item.get("title", ""),
                            item.get("evidence", ""), item.get("ready", ()))
+
+
+def _reset_model_retry_budget(base):
+    for path in base.rglob("analysis-session.json"):
+        session = read(path)
+        if session.get("exhausted") or ("retry_counts" not in session and session.get("attempt", 0) >= 4):
+            save(path, {**session, "retry_counts": {"response": 0, "format": 0}, "exhausted": False})
 
 
 def requeue(job_id, operation, serial):
     with mutex, db() as c:
         row = get(job_id)
-        if row["state"] not in {"attention","failed","ready","review","waiting"}:
+        if row["state"] not in {"attention","failed","ready","review","waiting","cancelled"}:
             raise ValueError("当前任务状态不支持此操作")
         config = json.loads(row["config"])
         if "commit" not in config and "input_sha" not in config:
             config = inputs(config)
-        ids = {t["id"] for t in (config.get("recipe") or {}).get("targets", []) if not is_feedback(t)}
+        ids = {t["id"] for t in (config.get("recipe") or {}).get("targets", [])}
         if operation not in {"auto","install"} and operation not in ids:
             raise ValueError("未知截图目标")
         if operation != "auto" and not serial:
@@ -239,8 +335,60 @@ def requeue(job_id, operation, serial):
         c.execute("UPDATE jobs SET serial=?,operation=?,config=? WHERE id=?",
                   (serial,operation,json.dumps(config),job_id))
         c.execute("DELETE FROM job_recovery WHERE job=?", (job_id,))
+        _reset_model_retry_budget(folder(row))
         record_event(c, job_id, "queued", "已重新加入队列", "queue")
     wake.set()
+
+
+def review_screenshots(job_id, decision, note="", recipe=None, *, expected_event):
+    if decision not in {"reject", "retake", "revise"}:
+        raise ValueError("未知审核操作")
+    with mutex, db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        job = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if not job:
+            raise ValueError("任务不存在")
+        if job["state"] not in {"review", "attention", "rejected", "failed", "cancelled", "ready"}:
+            raise ValueError("当前任务状态不支持调整审核结果")
+        if latest_event(conn, job_id)["seq"] != expected_event:
+            raise ValueError("任务状态已更新，请刷新后重新确认")
+        if decision == "reject" and job["state"] not in {"review", "attention"}:
+            raise ValueError("当前批次无法打回")
+        base = folder(job)
+        config = json.loads(job["config"])
+        analysis = (base / "analysis.json").is_file()
+        previous = config.get("screenshot_review", {})
+        note = agent.redact(note.strip())
+        if decision == "revise" and recipe is None and not (note and config.get("fusion_id") and analysis):
+            raise ValueError("请填写调整要求，或提交完整的截图配方")
+        if decision == "reject" and not review_candidates(base, job["state"], previous.get("revision")):
+            raise ValueError("当前批次没有可打回的候选图")
+        if not (base / "bundle" / "build_attestation.json").is_file():
+            raise ValueError("截图包尚未就绪")
+        if decision != "reject" and not job["serial"]:
+            raise ValueError("批次尚未配置采集设备")
+        if recipe is not None:
+            manifest = base / "bundle" / "injection_plan.json"
+            if analysis and config.get("fusion_id") and manifest.is_file():
+                from .planning import bind_gallery_resources
+
+                bind_gallery_resources(recipe, read(manifest)["decision"])
+        preserve_candidates(base)
+        config["screenshot_review"] = {"revision": uuid.uuid4().hex, "decision": decision, "note": note,
+                                       "recipe": recipe.model_dump() if recipe else None}
+        if decision != "reject":
+            config["rebuild"] = False
+        conn.execute("UPDATE jobs SET operation='auto',config=? WHERE id=?", (json.dumps(config), job_id))
+        conn.execute("DELETE FROM job_recovery WHERE job=?", (job_id,))
+        _reset_model_retry_budget(folder(job))
+        state = "rejected" if decision == "reject" else "queued"
+        message = {"reject": "审核已打回，旧图已归档", "revise": "已入队，调整截图计划后重新采集",
+                   "retake": "已入队，按当前计划重新采集全部截图"}[decision]
+        record_event(conn, job_id, state, f"{message} · {note}" if note else message,
+                     "review" if decision == "reject" else "queue")
+    if decision != "reject":
+        wake.set()
+    return state
 
 
 def _approval_eligible(conn, job_id, expected_event):
@@ -272,6 +420,7 @@ def retry_from_approval(job_id, expected_event, *, conn=None):
         if not _approval_eligible(conn, job_id, expected_event):
             return False
         conn.execute("DELETE FROM job_recovery WHERE job=?", (job_id,))
+        _reset_model_retry_budget(folder(get(job_id)))
         record_event(conn, job_id, "queued", "已通过飞书授权继续执行", "queue")
         return True
     with mutex, db() as c:
@@ -282,7 +431,7 @@ def retry_from_approval(job_id, expected_event, *, conn=None):
     return queued
 
 
-def _claim_next():
+def _claim_next(*, only=None, device_retry=False):
     with mutex, db() as c:
         c.execute("BEGIN IMMEDIATE")
         current = int(datetime.fromisoformat(now()).timestamp())
@@ -294,15 +443,18 @@ def _claim_next():
                 FROM job_recovery
             )
             SELECT j.*, r.due AS retry_due FROM jobs j LEFT JOIN retry r ON j.id=r.job
-            WHERE j.state='queued' OR (j.state='waiting' AND (
+            WHERE (:only IS NULL OR j.id=:only)
+              AND (:device_retry=0 OR (j.state='waiting' AND r.category='device' AND r.due<=:current))
+              AND (j.state='queued' OR (j.state='waiting' AND (
                 r.due IS NULL OR r.due<=:current OR
-                (r.category='page' AND r.due<=:reservation)))
+                (r.category='page' AND r.due<=:reservation))))
             ORDER BY
-                CASE WHEN j.state='waiting' AND r.category='page' THEN 0 ELSE 1 END,
-                CASE WHEN j.state='waiting' AND r.category='page' THEN r.due END,
+                CASE WHEN j.state='waiting' AND r.category IN ('page','device') THEN 0 ELSE 1 END,
+                CASE WHEN j.state='waiting' AND r.category IN ('page','device') THEN r.due END,
                 j.rowid
             LIMIT 1
-        """, {"current": current, "reservation": current + PAGE_RETRY_RESERVATION_SECONDS}).fetchone()
+        """, {"current": current, "reservation": current + PAGE_RETRY_RESERVATION_SECONDS, "only": only,
+              "device_retry": device_retry}).fetchone()
         if row:
             due = row["retry_due"]
             if row["state"] == "waiting" and due is not None and due > current:
@@ -320,13 +472,21 @@ def _claim_next():
 def _record_failure(job, exc):
     job_id = job["id"]
     with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        row = c.execute("SELECT state FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if row and row["state"] in {"cancelled", "cancelling"}:
+            _finish_cancellation(c, job_id)
+            return
         stage = latest_event(c, job_id)["stage"]
         category, message = recovery.classify(exc, stage)
         if category == "unexpected":
             logger.error("Unexpected production error in %s / %s", job_id, stage, exc_info=exc)
-        retry = recovery.DELAYS.get(category, ()) if job["operation"] == "auto" else ()
-        previous = c.execute("SELECT attempt FROM job_recovery WHERE job=?", (job_id,)).fetchone()
-        attempt = previous["attempt"] if previous else 0
+        exhausted = getattr(exc, "repair_exhausted", False)
+        retry = recovery.DELAYS.get(category, ()) if job["operation"] == "auto" and not exhausted else ()
+        if exhausted:
+            message = "模型修订次数已用完。" + message
+        previous = c.execute("SELECT attempt,category FROM job_recovery WHERE job=?", (job_id,)).fetchone()
+        attempt = previous["attempt"] if previous and previous["category"] == category else 0
         retry_at = None
         if attempt < len(retry):
             seconds = retry[attempt]
@@ -339,6 +499,8 @@ def _record_failure(job, exc):
         if retry_at:
             if category == "page" and seconds <= PAGE_RETRY_RESERVATION_SECONDS:
                 timing = f"{seconds} 秒后优先重试"
+            elif category == "device":
+                timing = f"冷却 {seconds} 秒后进入优先重试队列，等待设备调度"
             else:
                 timing = f"最早 {seconds} 秒后自动重试"
             record_event(c, job_id, "waiting", f"{message}。{timing}（{attempt}/{len(retry)}）", stage)
@@ -354,52 +516,137 @@ def _capture_keys(recipe, apk_sha, media, gallery, serial):
         return json.dumps(value, sort_keys=True, ensure_ascii=False).encode()
 
     execution = hashlib.sha256(encoded([apk_sha, media, sorted(gallery), serial,
-                                        [action.model_dump() for action in recipe.setup]]))
+                                        [_checkpoint_action(action) for action in recipe.setup]]))
+    if recipe.entry_ready:
+        execution.update(encoded(recipe.entry_ready))
+    if recipe.entry_excludes:
+        execution.update(encoded(recipe.entry_excludes))
+    if recipe.startup_steps:
+        execution.update(encoded([_checkpoint_action(action) for action in recipe.startup_steps]))
+    if recipe.setup_ready:
+        execution.update(encoded(recipe.setup_ready))
     checks = {}
     for target in recipe.targets:
-        execution.update(encoded(target.model_dump()))
+        record = target.model_dump(exclude={"steps"})
+        if not target.skip_steps_if_ready:
+            record.pop("skip_steps_if_ready", None)
+        if not target.demo_ready:
+            record.pop("demo_ready", None)
+        record["steps"] = [_checkpoint_action(action) for action in target.steps]
+        execution.update(encoded(record))
         checks[target.id] = execution.hexdigest()
     return checks
 
 
-def _checked_candidates(base, recipe, checkpoints, automatic):
-    target_ids = {target.id for target in recipe.targets if not is_feedback(target.model_dump())}
+def _checkpoint_action(action):
+    # Recipes saved before indexed selectors already have valid checkpoints.
+    record = action.model_dump(exclude={key for key in (
+        "before", "match_index", "within", "source_ref", "stable_ref", "skip_if", "reveal",
+    ) if getattr(action, key) is None})
+    if action.anchor is None:
+        record.pop("anchor", None)
+    return record
+
+
+def _checked_candidates(base, recipe, checkpoints, automatic, revision=None):
+    target_ids = {target.id for target in recipe.targets}
     matched = {}
-    prior_path = base / "candidates-before-repair.json"
-    prior = read(prior_path) if automatic and prior_path.is_file() else []
+    prior = archived_candidates(base) if automatic else []
     for shot in [*prior, *shots(base)]:
         name, target = shot.get("file"), shot.get("target")
-        if target not in target_ids or is_feedback(shot) or not isinstance(name, str) or not re.fullmatch(r"[\w-]+\.png", name):
+        if target not in target_ids or shot.get("review_revision") != revision:
             continue
         if automatic and shot.get("checkpoint") != checkpoints[target]:
             continue
-        path = base / "raw" / name
-        if not path.is_file() or path.is_symlink() or sha(path) != shot.get("sha256"):
-            continue
-        matched[target] = shot
+        if candidate_path(base, shot):
+            matched[target] = shot
     return matched
 
 
-def _feedback_for_plan(config, base, device, target, failure, analysis):
-    from .planning import SENSITIVE, evidence
+def candidate_path(base, shot):
+    name = shot.get("file")
+    if not isinstance(name, str) or not re.fullmatch(r"[\w-]+\.png", name) or is_feedback(shot):
+        return None
+    path = base / "raw" / name
+    if path.is_file() and not path.is_symlink() and sha(path) == shot.get("sha256"):
+        return path
+    return None
+
+
+def archived_candidates(base):
+    index = base / "candidates-before-repair.json"
+    return read(index) if index.is_file() else []
+
+
+def preserve_candidates(base):
+    active = shots(base)
+    if active:
+        preserved = {shot["file"]: shot for shot in [*archived_candidates(base), *active] if shot.get("file")}
+        save(base / "candidates-before-repair.json", list(preserved.values()))
+
+
+def review_candidates(base, state, revision=None):
+    active = [shot for shot in shots(base) if shot.get("review_revision") == revision and candidate_path(base, shot)]
+    if state in {"review", "delivered"}:
+        return active
+    current = {shot["target"]: shot for shot in active}
+    for shot in reversed(archived_candidates(base)):
+        if shot.get("review_revision") == revision and shot["target"] not in current and candidate_path(base, shot):
+            current[shot["target"]] = shot
+    return list(current.values())
+
+
+def _feedback_for_plan(config, base, device, target, failure, analysis, execution_recipe, route_revision, current,
+                       startup_blocker=None, *, live_escalation=False):
+    from .planning import SENSITIVE, evidence, recipe_evidence_files
     from .common import run, tool
 
-    proof = evidence(config)
+    proof = evidence(config, extra_files=recipe_evidence_files({"recipe": execution_recipe}))
     observed = device.seed_observations(proof)
     known_labels = {label for labels in proof["screens"].values() for label in labels}
-    failure_labels = sorted(known_labels.intersection(getattr(failure, "screen_labels", ())))[:40]
-    if not observed["visible_labels"] and not failure_labels and not isinstance(failure, PickerError):
-        return False
-    observed.update(target=target.id if target else "setup",
+    failed_labels = getattr(failure, "screen_labels", ())
+    failure_labels = sorted(known_labels.intersection(failed_labels))[:40]
+    verified_prefix = []
+    if target:
+        for earlier in execution_recipe["targets"]:
+            if earlier["id"] == target.id or earlier["id"] not in current:
+                break
+            verified_prefix.append(earlier["id"])
+    runtime_sources = set(proof.get("navigation_evidence", ()))
+    visible_sources = [row for row in failed_labels if row.startswith("source:")
+                       and row[7:].rsplit(":", 2)[0] in runtime_sources]
+    observed.update(target=getattr(failure, "target", None) or "setup",
+                    verified_prefix=verified_prefix,
                     expected_page=list(target.ready_labels) if target else [],
+                    expected_demo=list(target.demo_ready) if target else [],
                     missing=list(getattr(failure, "missing", ())),
                     matched=list(getattr(failure, "matched", ())),
+                    candidate_count=getattr(failure, "candidate_count", 0),
+                    candidates=list(getattr(failure, "candidates", ())),
                     blocked_by=list(getattr(failure, "blocked_by", ())),
                     action=getattr(failure, "action", None),
                     previous_action=getattr(failure, "previous_action", None),
-                    failure_labels=failure_labels)
+                    failure_labels=failure_labels,
+                    visible_sources=list(dict.fromkeys(visible_sources))[:20],
+                    startup_blocker=startup_blocker or capture.Device.startup_blocker(failed_labels),
+                    failure_kind=(getattr(failure, "action", None) or {}).get(
+                        "failure", "demo_not_ready" if isinstance(failure, capture.DemoNotReady) else "page"),
+                    observation_available=bool(observed["visible_labels"] or failure_labels or visible_sources))
+    observed["screen_state"] = capture.screen_state(failed_labels)[0]
+    if isinstance(failure, capture.CapturePresentationError):
+        observed["presentation_issue"] = failure.reason
+    observed["foreground"] = getattr(failure, "observed_foreground", None)
+    observed["visible_markers"] = list(dict.fromkeys(
+        label for label in failed_labels if label in proof.get("stable_refs", {})
+    ))[:20]
+    expected = [*getattr(failure, "missing", ()), (observed.get("action") or {}).get("label", "")]
+    expected_text = {capture.label_text(marker) for marker in expected if marker and ":" not in marker}
+    observed["ocr_matches"] = [row for row in getattr(failure, "ocr_rows", ())
+                               if capture.label_text(row["text"]) in expected_text][:8]
     if isinstance(failure, PickerError):
         observed["picker"] = {"stage": failure.stage, "foreground_package": failure.foreground}
+    if getattr(failure, "frame", None):
+        observed["frame"] = failure.frame
     snippets = []
     for file in proof["screens"]:
         if len(snippets) >= 3:
@@ -410,50 +657,108 @@ def _feedback_for_plan(config, base, device, target, failure, analysis):
         for match in re.finditer(r'if\s*\([^\n]*(?:seed|preset|mock)[^\n]*\)', text, re.I):
             snippet = text[max(0, match.start()-330):match.end()+260]
             if not SENSITIVE.search(snippet):
-                snippets.append(snippet[:900])
+                line = text.count("\n", 0, match.start()) + 1
+                snippets.append(source_link(file, max(1, line - 8), line + 8))
     observed["initialization_evidence"] = snippets[:3]
     marker = base / "device-feedback.json"
     previous = read(marker) if marker.is_file() else {}
-    repair_round = previous.get("round", 1 if previous else 0) + 1
-    feedback = {"fingerprint": analysis["fingerprint"], "round": repair_round, "observation": observed}
-    save(base / "repair" / f"feedback-{repair_round}.json", feedback)
+    same_route = previous.get("route_revision") == route_revision and previous.get("execution_recipe")
+    completed = previous.get("completed_rounds")
+    if completed is None:
+        completed = previous.get("round", 0) if previous.get("fingerprint") != analysis["fingerprint"] else 0
+    completed = completed if same_route else 0
+    round_number = completed + int(not live_escalation)
+    cycle = previous.get("cycle", 1) + int(bool(previous) and not same_route)
+    injection_path = base / "bundle" / "injection_plan.json"
+    injection = read(injection_path).get("decision", analysis["injection"]) if injection_path.is_file() else analysis["injection"]
+    feedback = {"fingerprint": analysis["fingerprint"], "round": round_number, "observation": observed,
+                "completed_rounds": completed,
+                "execution_recipe": execution_recipe, "execution_injection": injection,
+                "route_revision": route_revision, "cycle": cycle}
+    if live_escalation:
+        feedback["live_escalation"] = True
+    suffix = "-device" if live_escalation else ""
+    save(base / "repair" / f"feedback-{cycle}-{round_number}{suffix}.json", feedback)
     save(marker, feedback)
     return True
 
 
-def _apply_pending_repair(config, base, analysis, analyze, report):
+def _apply_pending_repair(config, base, analysis, analyze, report, *, live_device=None):
     marker = base / "device-feedback.json"
     if not marker.is_file():
         return analysis
     feedback = read(marker)
+    if feedback.get("applied_fingerprint") == analysis["fingerprint"]:
+        return analysis
     if feedback.get("fingerprint") != analysis["fingerprint"]:
         return analysis
     repair_round = feedback.get("round", 1)
-    report(f"根据设备现场与上版配方修正第 {repair_round}/2 轮", "analysis")
-    repair_dir = base / "repair" / str(repair_round) if "round" in feedback else base / "repair"
-    revised = analyze(dict(config, observations=feedback["observation"],
-                           reference_recipe=analysis["recipe"],
-                           reference_injection=analysis["injection"],
-                           reference_commit=config["commit"]), repair_dir, report)
-    if revised["fingerprint"] == analysis["fingerprint"]:
-        raise ValueError("模型方案未通过复核：未生成新的配方")
-    if revised["recipe"] == analysis["recipe"] and revised["injection"] == analysis["injection"]:
-        raise ValueError("模型方案未通过复核：修订结果与当前配方及注入清单相同")
+    live_escalation = feedback.get("live_escalation", False)
+    if live_escalation or live_device or repair_round > REPAIR_LIMIT:
+        report("正在依据设备现场核验结果修订路线", "analysis")
+    else:
+        report(f"设备路线回修（{repair_round}/{REPAIR_LIMIT}） · 已提交失败动作和设备证据", "analysis")
+    repair_dir = base / "repair"
+    if "execution_recipe" in feedback:
+        suffix = "-device" if live_escalation else ""
+        repair_dir /= f"{feedback.get('cycle', 1)}-{repair_round}{suffix}"
+    reference = feedback.get("execution_recipe", analysis["recipe"])
+    injection = feedback.get("execution_injection", analysis["injection"])
+    history = []
+    for path in sorted((base / "repair").glob("feedback-*.json"), key=lambda item: item.stat().st_mtime)[-5:]:
+        observation = read(path).get("observation", {})
+        history.append({field: observation.get(field) for field in (
+            "target", "action", "missing", "visible_labels", "visible_markers", "visible_sources",
+            "screen_state", "ocr_matches",
+        )})
+    debug_overlay = None
+    try:
+        attestation = base / "bundle/build_attestation.json"
+        if config.get("mode") == "source" and attestation.is_file():
+            signature = read(attestation).get("capture_source_patch")
+            if signature:
+                overlay = capture_source_patch(dict(config, recipe=reference), source_patch(config))
+                if overlay and overlay.signature == signature:
+                    debug_overlay = overlay
+    except (OSError, ValueError):
+        pass
+    revised = analyze(dict(config, observations=feedback["observation"], failure_base=base,
+                           conversation_base=base, conversation_fingerprint=analysis["fingerprint"],
+                           source_debug_overlay=debug_overlay,
+                           reference_recipe=reference,
+                           reference_injection=injection,
+                           reference_commit=config["commit"],
+                           live_device=live_device,
+                           capture_requirements=(config.get("capture_requirements") or "") + (
+                               "\n设备核验已接管。调用 inspect_capture_screen 检查当前视口，必要时执行一次滚动或收键盘并读取结果。"
+                               "从失败步骤继续，移除执行当前动作无需成立的断言，返回完整可重放配方。"
+                               if live_device else ""
+                           ),
+                           repair_history=history),
+                      repair_dir, report)
+    if revised["recipe"] == reference and revised["injection"] == injection:
+        report("本轮配方和注入清单相同，将复验设备现场并检查实际执行进展", "analysis")
     save(repair_dir / "previous-analysis.json", analysis)
     save(base/"analysis-before-repair.json", analysis)
-    active = shots(base)
-    backup = base / "candidates-before-repair.json"
-    if active:
-        previous = read(backup) if backup.is_file() else []
-        save(backup, list({shot.get("file", shot.get("target")): shot for shot in [*previous, *active]}.values()))
-        save(base/"candidates.json", [])
+    preserve_candidates(base)
     save(base/"analysis.json", revised)
+    save(marker, {**feedback, "applied_fingerprint": revised["fingerprint"],
+                  "completed_rounds": feedback.get("completed_rounds", max(0, repair_round - 1))})
+    report("模型方案已接收，接下来核对 APK 构建输入并从入口重放路线", "analysis")
     return revised
 
 
-def process(job):
-    while _process_attempt(job):
+def process(job, prepared=None):
+    while True:
+        if prepared is None:
+            prepared = _prepare(job)
+        if not prepared:
+            return
+        with device_lock:
+            if not _capture_attempt(job, *prepared):
+                return
         job = get(job["id"])
+        prepared = None
 
 
 def _verified_recipe(config, injection):
@@ -468,35 +773,53 @@ def _verified_recipe(config, injection):
     if entry["commit"] != config.get("commit"):
         return None
     recipe = Recipe.model_validate(entry["recipe"])
-    photos = [resource["name"] for resource in injection.get("resources", [])
-              if resource.get("delivery") == "gallery"]
-    for action in [*recipe.setup, *(step for target in recipe.targets for step in target.steps)]:
-        if action.kind == "pick_image" and action.label == "$first_photo":
-            if not photos:
-                raise ValueError("已核对的截图配方需要一张本批相册原图")
-            action.label = photos[0]
-    supplemental = entry.get("resources", [])
-    if supplemental:
-        names = {resource["name"].casefold() for resource in injection.get("resources", [])}
-        injection = {**injection, "resources": [*injection.get("resources", []),
-                     *(resource for resource in supplemental if resource["name"].casefold() not in names)]}
+    resources = [dict(resource) for resource in injection.get("resources", [])]
+    names = {resource["name"].casefold() for resource in resources}
+    resources.extend(dict(resource) for resource in entry.get("resources", [])
+                     if resource["name"].casefold() not in names)
+    injection = {**injection, "resources": resources}
+    from .planning import bind_gallery_resources
+    bind_gallery_resources(recipe, injection, verified_template=True)
     return recipe.model_dump(), injection
 
 
-def _process_attempt(job):
+def _prepare(job):
     job_id = job["id"]
     base = folder(job)
     bundle = base / "bundle"
     config = json.loads(job["config"])
+    review = config.get("screenshot_review", {})
+    reviewing = review.get("decision") in {"retake", "revise"}
+    if reviewing and review.get("recipe") and not config.get("fusion_id"):
+        config["recipe"] = review["recipe"]
+        with db() as conn:
+            conn.execute("UPDATE jobs SET config=? WHERE id=?", (json.dumps(config), job_id))
     def report(msg, stage=None):
         mark(job_id,"running",msg,stage)
     if config["mode"] == "source":
-        config["sdk"] = str(flutter_path().parent.parent)
+        sdk = str(flutter_path().parent.parent)
+        if config.get("sdk") != sdk:
+            config["sdk"] = sdk
+            with db() as c:
+                c.execute("UPDATE jobs SET config=? WHERE id=?", (json.dumps(config), job_id))
     patch = source_patch(config)
+    from .source_patches import BRUNCHCIRCLE_SHELL, ZENVO_RECORDER, VLTBX_SHELL, repair_capture_route
+    if patch and patch.path == VLTBX_SHELL:
+        config["capture_overlay"] = patch
+    config["startup_overlay_present"] = bool(patch and patch.path not in {BRUNCHCIRCLE_SHELL, ZENVO_RECORDER, VLTBX_SHELL})
     analysis=None
+    route_revision = None
     if config.get("fusion_id"):
-        from .planning import analyze
+        from .planning import (
+            analyze, evidence, recipe_evidence_files,
+            validate_route_continuity, validate_tab_coverage,
+        )
+        using_verified_recipe = False
+        route_evidence = None
         cached=base/"analysis.json"
+        config["agent_project"] = job["project"]
+        config["agent_job"] = job_id
+        config["agent_context"] = agent.production_context(job["project"], config["commit"], job=job_id)
         report("正在读取源码和平台产品资料", "analysis")
         if patch and patch.path == JOINPIX_ENTRY:
             config["capture_requirements"] = (
@@ -506,10 +829,61 @@ def _process_attempt(job):
             )
         elif patch and patch.path == JOVELLE_ROOT:
             config["capture_requirements"] = "截图入口已处理首启浮层，使用自带角色素材与本地页面，无需注入授权或生成素材。"
-        analysis=read(cached) if cached.is_file() else analyze(config,base,report)
+        analysis=read(cached) if cached.is_file() else None
+        guidance_id = config["agent_context"]["guidance_id"]
+        if analysis is None:
+            analysis = analyze(dict(config, source_debug_overlay=patch), base, report)
+        elif not reviewing and guidance_id > analysis.get("guidance_id", 0) and job["operation"] == "auto":
+            marker = base / "device-feedback.json"
+            feedback = read(marker) if marker.is_file() else {}
+            if feedback.get("fingerprint") != analysis["fingerprint"] or not feedback.get("observation"):
+                report("正在把应用对话中的生产要求纳入配方", "analysis")
+                revised = analyze(dict(config, reference_recipe=analysis["recipe"], source_debug_overlay=patch,
+                                       conversation_base=base, conversation_fingerprint=analysis["fingerprint"],
+                                       reference_injection=analysis["injection"], reference_commit=config["commit"]),
+                                  base / "operator-repair", report)
+                preserve_candidates(base)
+                save(cached, revised)
+                analysis = revised
         if analysis["commit"]!=config["commit"] or analysis["platform_record"]["feishu_record_id"]!=config["fusion_id"]:
             raise ValueError("已保存分析与该任务的源码或平台记录不一致")
-        if patch and patch.path == PAWPAL_APP:
+        if reviewing:
+            manifest = bundle / "injection_plan.json"
+            recipe_config = config.get("recipe") or analysis["recipe"]
+            injection = read(manifest).get("decision", analysis["injection"]) if manifest.is_file() else analysis["injection"]
+            route_revision = hashlib.sha256(f"{config['commit']}:{CAPTURE_EXECUTOR_VERSION}:{review['revision']}".encode()).hexdigest()
+            if review.get("recipe") and analysis.get("screenshot_review_revision") != review["revision"]:
+                recipe_config = review["recipe"]
+            elif (review["decision"] == "revise" and not review.get("recipe")
+                  and analysis.get("screenshot_review_revision") != review["revision"]):
+                report("正在根据审核意见修订截图目标与操作路线", "analysis")
+                revised = analyze(dict(config, reference_recipe=recipe_config, reference_injection=injection,
+                                       reference_commit=config["commit"], source_debug_overlay=patch,
+                                       conversation_base=base, conversation_fingerprint=analysis["fingerprint"],
+                                       capture_requirements=(config.get("capture_requirements") or "")
+                                       + "\n本批截图审核要求：" + review["note"]
+                                       + "\n按审核意见调整目标和完整操作路线，核对受影响目标之后的步骤。"),
+                                  base / "review-revisions" / review["revision"], report)
+                before = Recipe.model_validate(recipe_config).model_dump(exclude={"summary"})
+                after = Recipe.model_validate(revised["recipe"]).model_dump(exclude={"summary"})
+                if before == after and all(injection.get(key, []) == revised["injection"].get(key, [])
+                                           for key in ("preferences", "resources")):
+                    raise ValueError("模型未调整截图目标、执行路线或素材，请补充审核要求或手动编辑配方")
+                revised = {**revised, "screenshot_review_revision": review["revision"]}
+                save(cached, revised)
+                analysis = revised
+                recipe_config, injection = analysis["recipe"], analysis["injection"]
+            elif analysis.get("screenshot_review_revision") == review["revision"]:
+                recipe_config, injection = analysis["recipe"], analysis["injection"]
+            feedback_path = base / "device-feedback.json"
+            feedback = read(feedback_path) if feedback_path.is_file() else {}
+            if feedback.get("route_revision") == route_revision:
+                revised = _apply_pending_repair(config, base, analysis, analyze, report)
+                if revised is not analysis:
+                    analysis = {**revised, "screenshot_review_revision": review["revision"]}
+                    save(cached, analysis)
+                    recipe_config, injection = analysis["recipe"], analysis["injection"]
+        elif patch and patch.path == PAWPAL_APP:
             from .pawpal_recipe import capture_recipe
             recipe_config = capture_recipe()
             injection = {"reason":"截图包使用 Pawpal 内存演示数据","resources":[],"preferences":[]}
@@ -541,53 +915,136 @@ def _process_attempt(job):
             if patch and patch.path == TICKMO_HOME:
                 injection = {**injection, "preferences": [],
                              "reason": "截图专用启动跳过首启浮层，复用本批票根原图。"}
+            pending_path = base / "device-feedback.json"
+            pending = read(pending_path) if pending_path.is_file() else {}
             verified = _verified_recipe(config, injection)
-            verified_recipe = verified is not None
-            if verified_recipe:
+            verified_path = ROOT / "recipes" / "verified" / f"{config['name'].casefold().strip()}.json" if verified else None
+            route_revision = hashlib.sha256(json.dumps(
+                [config["commit"], CAPTURE_EXECUTOR_VERSION, PROBE_SIGNATURE, FLUTTER_BUILD_COMPATIBILITY, patch.signature if patch else None,
+                 sha(verified_path) if verified_path else None],
+            ).encode()).hexdigest()
+            stale_repair = pending.get("execution_recipe") and pending.get("route_revision") != route_revision
+            if stale_repair and verified:
+                report("采集配方或截图入口已更新，保留历史失败记录并重新验证", "analysis")
+            if verified and (not guidance_id or job["operation"] != "auto") and (
+                stale_repair or not pending.get("execution_recipe")
+            ):
                 recipe_config, injection = verified
+                using_verified_recipe = True
+                for field in ("startup_patch", "startup_steps"):
+                    if not recipe_config.get(field) and analysis["recipe"].get(field):
+                        recipe_config[field] = analysis["recipe"][field]
+                if recipe_config.get("startup_steps") or recipe_config.get("startup_patch"):
+                    recipe_config["entry_ready"] = recipe_config.get("entry_ready") or analysis["recipe"].get("entry_ready")
                 report("使用已核对且与当前源码提交匹配的采集配方", "analysis")
             else:
-                if job["operation"] == "auto" and any(is_feedback(t) for t in analysis["recipe"]["targets"]):
-                    report("正在更新旧配方，替换意见反馈截图目标", "analysis")
-                    revised = analyze(dict(config, reference_recipe=analysis["recipe"],
-                                           reference_injection=analysis["injection"],
-                                           reference_commit=config["commit"]), base / "presentation-repair", report)
-                    save(base / "presentation-repair" / "previous-analysis.json", analysis)
-                    save(cached, revised)
-                    analysis = revised
-                analysis = _apply_pending_repair(config, base, analysis, analyze, report)
+                if job["operation"] == "auto":
+                    from .planning import review_check, validate_capture_targets
+
+                    previous_warnings = analysis.get("validation_warnings", [])
+                    warnings = list(previous_warnings)
+                    cached_recipe = Recipe.model_validate(analysis["recipe"])
+                    review_check(warnings, "capture_targets", validate_capture_targets, cached_recipe)
+                    if config["mode"] == "source":
+                        route_evidence = evidence(config, extra_files=recipe_evidence_files(analysis))
+                        review_check(warnings, "tab_coverage", validate_tab_coverage,
+                                     cached_recipe.model_copy(deep=True), route_evidence)
+                        review_check(warnings, "route_continuity", validate_route_continuity, cached_recipe)
+                    if warnings != previous_warnings:
+                        analysis = {**analysis, "validation_warnings": warnings}
+                        save(cached, analysis)
+                        report(f"执行前核对发现 {len(warnings)} 项静态提示，继续设备验收", "analysis")
+                if not stale_repair:
+                    analysis = _apply_pending_repair(config, base, analysis, analyze, report)
                 recipe_config = analysis["recipe"]
                 injection = analysis["injection"]
+        from .planning import bind_gallery_resources, bind_source_routes
+        bound_recipe = Recipe.model_validate(recipe_config)
+        bind_gallery_resources(bound_recipe, injection)
+        if config["mode"] == "source":
+            files = recipe_evidence_files({"recipe": recipe_config})
+            if route_evidence is None:
+                route_evidence = evidence(config, extra_files=files)
+            else:
+                from .analysis_evidence import SourceFiles
+
+                SourceFiles(config, route_evidence).index_evidence(files)
+            bind_source_routes(bound_recipe, route_evidence.get("navigation_evidence", {}))
+        if not reviewing and repair_capture_route(config, bound_recipe):
+            report("已按设备故障现场修正当前提交的截图路线", "analysis")
+        from .startup import apply_supported_startup
+        applied = None if reviewing else apply_supported_startup(config, bound_recipe, patch)
+        if applied:
+            strategy, removed = applied
+            report(f"已匹配通用首启策略 {strategy}，省略 {removed} 步已由源码处理的操作", "analysis")
+        if config["name"].casefold() == "soriva" and config["commit"] == "de8ecc1d8241a57d110d7ed5b42fc7b519fb9af5":
+            injection = {**injection, "preferences": [
+                pref for pref in injection.get("preferences", []) if pref["key"] != "sorbloomdatadisclosurevxhpmwflag"
+            ]}
+        recipe_config = bound_recipe.model_dump()
         from .seeding import materialize
         report(f"截图计划已确认，共 {len(recipe_config['targets'])} 个功能页面")
         report("正在准备演示资源与临时注入适配器", "resources")
-        seeds=materialize(injection,Path(config["source"]),config["commit"],base/"generated",config.get("image_route"))
+        if using_verified_recipe:
+            actions = [*bound_recipe.startup_steps, *bound_recipe.setup,
+                       *(step for target in bound_recipe.targets for step in target.steps)]
+            referenced = {value for step in actions for value in (step.label, step.value)}
+            referenced.update(pref["value"] for pref in injection.get("preferences", []) if pref["type"] == "file")
+            resources = injection.get("resources", [])
+            used = [resource for resource in resources if resource.get("kind") != "illustration"
+                    or resource.get("delivery") != "gallery" or resource["name"] in referenced]
+            if len(used) < len(resources):
+                injection = {**injection, "resources": used}
+                report(f"已跳过 {len(resources) - len(used)} 张执行配方未引用的相册演示图", "resources")
+        seeds = materialize(injection, Path(config["source"]), config["commit"], base / "generated",
+                            config.get("image_route"), image_history=base.parent)
+        for receipt in seeds["manifest"]["images"]:
+            if receipt.get("reused_from_job"):
+                report(f"已核对并复用本应用历史演示图 · {receipt['name']}", "resources")
         backend = seeds["manifest"]["storage_backend"]
         storage = {"farlon_hive":"通过 Hive 准备截图引导", "shared_preferences":"通过 SharedPreferences 写入演示数据",
                    "none":"本次无需写入应用存储"}[backend]
         report(f"已准备 {len(seeds['media'])} 份演示素材 · {storage}")
+        config.pop("capture_overlay", None)
+        for field in ("agent_project", "agent_job", "agent_context"):
+            config.pop(field, None)
         config.update(recipe=recipe_config,demo=seeds["demo"],media=seeds["media"],adapter_text=seeds["adapter_text"],gallery=seeds.get("gallery",[]))
         save(bundle/"injection_plan.json",dict(decision=injection,manifest=seeds["manifest"]))
         with db() as c:
             c.execute("UPDATE jobs SET config=? WHERE id=?",(json.dumps(config,default=str),job_id))
     recipe = Recipe.model_validate(config["recipe"])
+    patch = capture_source_patch(config, patch)
+    if recipe.startup_patch:
+        paths = [item.path for item in (patch, *patch.additional) if item.startup_strategy]
+        report(f"已核对截图专用首启源码补丁 · {recipe.startup_patch} · {'、'.join(paths)}", "analysis")
+    if patch and any(item.demo_strategy for item in (patch, *patch.additional)):
+        report("已核对应用内置样例及空数据保护条件，将在设备上验收可见结果", "resources")
+    if recipe.startup_steps:
+        report(f"已接收 {len(recipe.startup_steps)} 个设备首启步骤，完成后核验业务入口", "analysis")
+    album = set(config.get("gallery") or ()) & set(config.get("media") or {})
+    picks = dict.fromkeys(action.label for action in [*recipe.setup, *(step for target in recipe.targets for step in target.steps)]
+                          if action.kind == "pick_image")
+    missing = [name for name in picks if name not in album]
+    if missing:
+        report("选图步骤与本批素材清单不匹配", "resources")
+        raise ValueError(f"选图引用缺少已准备的相册素材：{'、'.join(missing)}")
+    if picks:
+        report(f"已核对 {len(picks)} 张路线引用的相册原图 · {'、'.join(picks)}", "resources")
     attestation = bundle / "build_attestation.json"
-    apk = bundle / "capture.apk"
     report("正在检查本地构建产物" if config["mode"] == "source" else "正在归档已有 APK", "build")
-    prior_build = read(attestation) if attestation.is_file() else {}
-    patch_signature = patch.signature if patch else None
-    if (apk.is_file() and sha(apk) == prior_build.get("sha256")
-            and prior_build.get("capture_source_patch") == patch_signature
-            and (config["mode"] != "source" or (prior_build.get("probe_signature") == PROBE_SIGNATURE
-                 and prior_build.get("flutter", {}).get("frameworkVersion") == CAPTURE_FLUTTER_VERSION))
-            and (not analysis or prior_build.get("analysis_fingerprint")==analysis["fingerprint"])):
-        meta = prior_build
-        report("复用本批次已校验的截图包")
+    if config["mode"] == "apk" and attestation.is_file() and (bundle / "capture.apk").is_file():
+        meta = read(attestation)
+        if sha(bundle / "capture.apk") != meta.get("sha256"):
+            with build_lock:
+                meta = produce(config, bundle, report)
+        else:
+            report("已校验本批归档的 APK，继续设备验收")
     else:
-        meta = produce(config,bundle,report)
-        if analysis:
-            meta["analysis_fingerprint"]=analysis["fingerprint"]
-            save(attestation,meta)
+        with build_lock:
+            meta = produce(config, bundle, report)
+    if analysis and meta.get("analysis_fingerprint") != analysis["fingerprint"]:
+        meta["analysis_fingerprint"] = analysis["fingerprint"]
+        save(attestation, meta)
     save(bundle / "capture_plan.json",recipe.model_dump())
     media = []
     for name,digest in config.get("media",{}).items():
@@ -608,70 +1065,273 @@ def _process_attempt(job):
          document=config.get("doc_text",""),targets=[dict(id=t.id,title=t.title,evidence=t.evidence) for t in recipe.targets]))
     if not job["serial"]:
         return mark(job_id,"ready","截图包已就绪，可选择设备继续")
+    report("截图包已就绪，等待设备", "device")
+    return config, recipe, meta, media, analysis, patch, route_revision
+
+
+def _capture_attempt(job, config, recipe, meta, media, analysis, patch, route_revision):
+    job_id = job["id"]
+    base = folder(job)
+    bundle = base / "bundle"
+    apk = bundle / "capture.apk"
+
+    def report(msg, stage=None):
+        mark(job_id, "running", msg, stage)
+
     operation = job["operation"]
     serial=job["serial"]
+    dedicated_avd = preferences.current()["dedicated_capture_avd"].strip()
+    revision = config.get("screenshot_review", {}).get("revision")
+    eligible = len(recipe.targets)
+    device_path = base / "device.json"
+    if operation == "auto" and eligible >= 4 and device_path.is_file():
+        previous = read(device_path)
+        if previous.get("target") == serial and previous.get("serial"):
+            keys = _capture_keys(recipe, meta["sha256"], config.get("media", {}),
+                                 config.get("gallery", []), previous["serial"])
+            cached = _checked_candidates(base, recipe, keys, automatic=True, revision=revision)
+            if len(cached) == eligible:
+                save(base / "candidates.json", [cached[t.id] for t in recipe.targets if t.id in cached])
+                return mark(job_id, "review", f"已恢复 {len(cached)} 张校验通过的截图，请审核", "review")
     report("正在连接所选设备", "device")
+    transport_events = [event for event in job_events(job_id) if event["stage"] in {"device", "capture"}] if serial.startswith("avd:") else []
+    recovered_transport = any(recovery.adb_transport_lost(event["message"]) for event in transport_events)
+    previous = read(device_path) if device_path.is_file() else {}
+    recovered_transport = recovered_transport or bool(
+        serial.startswith("avd:") and previous.get("target") == serial and previous.get("software_rendering")
+    )
+    if (not recovered_transport and previous
+            and any(re.fullmatch(r"adb(?:\.exe)? 退出码 255", event["message"], re.I) for event in transport_events)):
+        if previous.get("target") == serial and previous.get("serial"):
+            try:
+                recovered_transport = not any(item["serial"] == previous["serial"] and item["state"] == "device"
+                                              for item in capture.devices())
+            except (OSError, ValueError):
+                pass
+    requested_target = serial
     if serial.startswith('avd:'):
         from .avd import ensure
-        serial=ensure(serial[4:],report)
-    device = Device(serial,meta)
-    save(base/"device.json",dict(target=job["serial"],serial=serial))
-    if config.get("gallery"):
-        from .gallery import place
-        report("正在准备系统相册原图")
-        for name in config["gallery"]:
-            device.gallery[name]=place(device,bundle/"demo"/name,job_id)
-        save(base/"gallery.json",dict(serial=serial,files=device.gallery))
+        serial = ensure(serial[4:], report, guard=lambda: check_cancelled(job_id))
+    elif dedicated_avd and re.fullmatch(r"emulator-\d+", serial):
+        from .avd import device_targets
+        requested_target, = device_targets([serial])
+    startup_receipt = None
+    if dedicated_avd and requested_target == f"avd:{dedicated_avd}":
+        startup_receipt = dict(state="pending", mode="owner_clean_install", avd=dedicated_avd,
+                               serial=serial, package=meta["package"], sha256=meta["sha256"],
+                               entry=recipe.entry_ready, excludes=recipe.entry_excludes)
     checkpoints = _capture_keys(recipe, meta["sha256"], config.get("media", {}),
                                 config.get("gallery", []), serial)
-    current = _checked_candidates(base, recipe, checkpoints, operation == "auto")
+    current = _checked_candidates(base, recipe, checkpoints, operation == "auto", revision=revision)
     verified = [current[t.id] for t in recipe.targets if t.id in current]
     if shots(base) != verified:
+        preserve_candidates(base)
         save(base/"candidates.json", verified)
-    eligible = sum(not is_feedback(target.model_dump()) for target in recipe.targets)
     if operation == "auto" and 4 <= len(current) == eligible:
         return mark(job_id, "review", f"已恢复 {len(current)} 张校验通过的截图，请审核", "review")
+    device = Device(serial,meta)
+    device.capture_emulator_permissions = (
+        operation == "auto" and config.get("mode") == "source" and meta.get("probe") == 1
+        and re.fullmatch(r"emulator-\d+", serial) is not None
+    )
+    device.report_permission = lambda message: report(message, "capture")
+    if patch:
+        device.source_lines = patch.runtime_locations()
+    if recovered_transport and meta.get("probe") == 1:
+        device.software_rendering = True
+        report("本批已有模拟器掉线记录，截图包改用 Flutter 软件渲染复验", "device")
+    save(device_path,dict(target=job["serial"],serial=serial,software_rendering=recovered_transport and meta.get("probe") == 1))
     try:
-        _capture_targets(job, config, base, recipe, device, apk, media, analysis, current, checkpoints, serial, report)
+        if config.get("gallery"):
+            from .gallery import place
+            report("正在准备系统相册原图")
+            for name in config["gallery"]:
+                device.gallery[name]=place(device,bundle/"demo"/name,job_id)
+            save(base/"gallery.json",dict(serial=serial,files=device.gallery))
+        welcome_recovered = False
+        for attempt in range(3):
+            try:
+                check_cancelled(job_id)
+                install_options = {"startup_receipt": startup_receipt} if startup_receipt is not None else {}
+                _capture_targets(job, config, base, recipe, device, apk, media, analysis, current, checkpoints, serial, report,
+                                 **install_options)
+                break
+            except capture.PageWaitError as exc:
+                if (operation != "auto" or config.get("mode") != "source" or not analysis or welcome_recovered
+                        or attempt == 2 or not capture.Device.startup_blocker(exc.screen_labels)
+                        or device.advance_capture_welcome() is not True):
+                    raise
+                welcome_recovered = True
+                report("已处理延迟出现的首启页，重新验证入口并重放已验路线", "capture")
+            except capture.ForegroundLost as exc:
+                automatic_route = operation in {"auto", "install"} or _retake_can_replay(recipe, operation)
+                if not automatic_route or attempt == 2:
+                    raise
+                report(f"{exc}。正在切回目标应用并恢复已验截图（{attempt + 1}/2）", "device")
     except (capture.PageWaitError, PickerError) as exc:
+        snapshot = None
+        observed_package = exc.foreground if isinstance(exc, PickerError) else None
+        try:
+            observed_package = device.foreground_package()
+            app_permission = (observed_package in capture.PERMISSION_CONTROLLERS
+                              and device.permission_request_owner(observed_package) == meta["package"])
+            if observed_package == meta["package"] or app_permission:
+                snapshot = device.adb("exec-out", "screencap", "-p", timeout=8)
+                exc.frame = save_failure_frame(base, snapshot)
+        except (OSError, ValueError) as frame_error:
+            logger.info("Failure screenshot unavailable for %s: %s", job_id, type(frame_error).__name__)
         if isinstance(exc, capture.PageWaitError):
             action = getattr(exc, "action", None)
             previous = getattr(exc, "previous_action", None)
             target_id = getattr(exc, "target", None)
+            runtime = None
+            exc.observed_foreground = None
             try:
-                save(base / "navigation-failure.json", {
+                foreground = observed_package
+                exc.observed_foreground = foreground if isinstance(foreground, str) else None
+                runtime = device.runtime_failure()
+            except (ValueError, OSError):
+                pass
+            screen, state_labels = capture.screen_state(exc.screen_labels)
+            incident = {
+                    "target": target_id, "state": screen,
+                    "foreground": exc.observed_foreground,
+                    "presentation_issue": exc.reason if isinstance(exc, capture.CapturePresentationError) else None,
+                    "expected": list(exc.labels),
+                    "action": {key: action[key] for key in ("kind", "label", "source_ref", "stable_ref", "within", "anchor", "tap_point", "failure", "before", "expect")
+                               if action and key in action},
+                    "visible_sources": sorted({label for label in exc.screen_labels if label.startswith("source:")})[:20],
+                    "visible": sorted({label for label in exc.screen_labels if not label.startswith("source:") and not re.search(r"\d|[\ue000-\uf8ff]", label)})[:20],
+            }
+            signature = hashlib.sha256(json.dumps([meta.get("sha256"), incident], sort_keys=True).encode()).hexdigest()
+            failure_path = base / "navigation-failure.json"
+            prior = read(failure_path) if failure_path.is_file() else {}
+            repeated = prior.get("signature") == signature and bool(
+                incident["visible"] or incident["visible_sources"] or incident["presentation_issue"]
+            )
+            if (not isinstance(runtime, dict) and not repeated and not incident["presentation_issue"]
+                    and exc.observed_foreground == meta["package"]):
+                try:
+                    from .ocr import read_screen
+                    if snapshot:
+                        exc.ocr_rows = read_screen(snapshot)
+                except Exception as ocr_error:
+                    logger.info("Navigation OCR unavailable for %s: %s", job_id, type(ocr_error).__name__)
+            try:
+                save(failure_path, {
                     "at": now(), "package": meta["package"], "serial": serial, "target": target_id,
                     "action": action, "previous_action": previous,
                     "expected": list(exc.labels), "matched": list(exc.matched),
                     "missing": list(exc.missing), "blocked_by": list(exc.blocked_by),
+                    "candidate_count": exc.candidate_count,
+                    "candidates": list(exc.candidates),
+                    "presentation_issue": incident["presentation_issue"],
                     "visible_labels": [label[:180] for label in dict.fromkeys(exc.screen_labels)][:40],
+                    "screen_state": screen, "state_labels": state_labels,
+                    "foreground": exc.observed_foreground, "signature": signature,
+                    "runtime": runtime if isinstance(runtime, dict) else None,
+                    "ocr": getattr(exc, "ocr_rows", []),
+                    "frame": getattr(exc, "frame", None),
                 })
             except OSError:
                 logger.warning("Could not persist navigation evidence for %s", job_id, exc_info=True)
+            if isinstance(runtime, dict) and (target_id == "setup" or screen == "loading"):
+                save(base / "app-runtime-failure.json", {
+                    "at": now(), "serial": serial, "package": meta["package"], **runtime
+                })
+                raise capture.AppRuntimeError(runtime["summary"]) from exc
+            if screen in {"loading", "empty"}:
+                report(f"设备仍处于{'加载' if screen == 'loading' else '空列表'}状态 · {'、'.join(state_labels)}", "capture")
+            blocker = capture.Device.startup_blocker(exc.screen_labels)
+            if blocker:
+                report(f"设备仍停在{'首启条款' if blocker == 'consent' else '首启介绍'}，尚未进入业务页面", "capture")
             last = action or previous
-            if last:
+            if isinstance(exc, capture.CapturePresentationError):
+                report(str(exc), "capture")
+            elif last:
                 label = last["label"] or last["kind"]
-                detail = "未定位到操作控件" if action else "操作已发送，未观察到目标页面"
+                if action and action.get("failure") == "selector_ambiguous":
+                    detail = f"找到 {exc.candidate_count} 处匹配控件，无法唯一定位"
+                elif action and action.get("failure") == "wrong_source_page":
+                    detail = "当前页面不满足操作前置条件，未发送点击"
+                else:
+                    detail = ("未定位到操作控件" if action and action.get("failure") == "selector_missing"
+                              else "操作已发送，未观察到目标页面")
                 report(f"{detail} · 第 {last['index']} 步 · {label}", "capture")
         if isinstance(exc, PickerError):
             save(base / "picker-failure.json", {
+                "at": now(), "frame": getattr(exc, "frame", None),
                 "target": getattr(exc, "target", None), "action": getattr(exc, "action", None),
                 "stage": exc.stage, "file": exc.asset, "foreground_package": exc.foreground,
                 "picker_control_ids": list(exc.controls),
             })
-        if (operation == "auto" and isinstance(exc, capture.PageWaitError)
-                and getattr(exc, "target", None) in (None, recipe.targets[0].id)
-                and not current and device.first_launch_terms()):
-            raise ValueError(capture.FIRST_LAUNCH_TERMS) from exc
+        startup_blocker = None
+        if isinstance(exc, capture.PageWaitError) and getattr(exc, "target", None) == "setup":
+            startup_blocker = capture.Device.startup_blocker(exc.screen_labels)
+            if not startup_blocker and device.first_launch_terms():
+                startup_blocker = "consent"
         if isinstance(exc, PickerError) and exc.stage != "not_open":
             raise
         marker = base / "device-feedback.json"
         feedback = read(marker) if marker.is_file() else {}
-        if patch or not analysis or verified_recipe or operation != "auto" or feedback.get("round", 1 if feedback else 0) >= 2:
-            raise
+        # Older feedback used a different executor. Its budget doesn't prevent
+        # a fresh repair of the route that actually ran under this executor.
+        exhausted = (feedback.get("execution_recipe") and feedback.get("route_revision") == route_revision
+                     and feedback.get("completed_rounds", feedback.get("round", 0)) >= REPAIR_LIMIT)
+        repeated = isinstance(exc, capture.PageWaitError) and repeated
+        special_recipe = not revision and patch and patch.path in {PAWPAL_APP, FRAMEIT_SPLASH, HUEFIX_EDITOR, JOINPIX_ENTRY, JOVELLE_ROOT}
         target = next((candidate for candidate in recipe.targets if candidate.id == getattr(exc, "target", None)), None)
+        escalation = base / "live-repair.json"
+        if (analysis and not special_recipe and operation == "auto" and config.get("mode") == "source"
+                and isinstance(exc, capture.PageWaitError) and (exhausted or repeated)
+                and (not escalation.is_file() or read(escalation).get("route_revision") != route_revision)):
+            from .live_repair import verify_visible_action
+            from .planning import analyze
+
+            report("正在设备上核验失败动作与当前可见控件", "capture")
+            repair = verify_visible_action(device, exc, target) if target else None
+            if repair and target.id not in current:
+                step_index, markers = repair
+                route = recipe.model_copy(deep=True)
+                steps = next(item.steps for item in route.targets if item.id == target.id)
+                steps[step_index].expect = markers
+                steps[step_index + 1].before = markers
+                preserve_candidates(base)
+                save(base / "analysis-before-repair.json", analysis)
+                revised = {**analysis, "recipe": route.model_dump()}
+                if revision:
+                    revised["screenshot_review_revision"] = revision
+                save(base / "analysis.json", revised)
+                # The previous pending repair may have failed on a different target.
+                save(marker, {**feedback, "fingerprint": "", "round": REPAIR_LIMIT})
+                save(escalation, {"route_revision": route_revision, "target": target.id, "verified": markers})
+                report("已在设备上核验下一步入口，从现有截图检查点重放修订路线", "capture")
+                return True
+            try:
+                _feedback_for_plan(config, base, device, target, exc, analysis, recipe.model_dump(),
+                                   route_revision, current, startup_blocker, live_escalation=True)
+                revised = _apply_pending_repair(
+                    {**config, "agent_job": job_id, "agent_project": job["project"]}, base, analysis, analyze, report,
+                    live_device=(device, lambda: mark(job_id, "running", "智能体正在核验设备页面", "capture")),
+                )
+            except (OSError, ValueError) as error:
+                save(escalation, {"route_revision": route_revision, "error": str(error)[:300]})
+                raise ValueError(f"设备现场修订未通过：{error}") from error
+            save(escalation, {"route_revision": route_revision, "analysis": revised["fingerprint"]})
+            return True
+        if repeated:
+            report("同一页面和失败动作再次出现，停止重复修订并保留现场", "capture")
+            raise ValueError(f"同一页面和失败动作再次出现。{exc}") from exc
+        if not analysis or special_recipe or operation != "auto" or exhausted:
+            if exhausted:
+                report("模型修订次数已用完，保留设备现场和已验截图", "capture")
+                exc.repair_exhausted = True
+            if startup_blocker == "consent" and not exhausted:
+                raise ValueError(capture.FIRST_LAUNCH_TERMS) from exc
+            raise
         try:
-            saved = _feedback_for_plan(config, base, device, target, exc, analysis)
+            saved = _feedback_for_plan(config, base, device, target, exc, analysis,
+                                       recipe.model_dump(), route_revision, current, startup_blocker)
         except (ValueError, OSError) as evidence_error:
             logger.info("Could not collect device evidence for %s: %s", job_id, type(evidence_error).__name__)
             raise exc from evidence_error
@@ -682,56 +1342,181 @@ def _process_attempt(job):
         return True
 
 
-def _capture_targets(job, config, base, recipe, device, apk, media, analysis, current, checkpoints, serial, report):
+def _retake_can_replay(recipe, target_id):
+    for target in recipe.targets:
+        if not target.ready_labels:
+            return False
+        if target.id == target_id:
+            return True
+    return False
+
+
+def _private_media(config, media, analysis):
+    shared = set(config.get("gallery") or ())
+    both = {p["value"] for p in analysis["injection"].get("preferences", ()) if p["type"] == "file"} if analysis else set()
+    return [p for p in media if p.name not in shared or p.name in both]
+
+
+def _reach_entry(recipe, device, base, report, *, startup=False):
+    previous_action = None
+    try:
+        if recipe.startup_steps:
+            stages = [action.before for action in recipe.startup_steps] + [recipe.entry_ready]
+            staged = all(stages) and all(action.kind != "tap_if_present" for action in recipe.startup_steps)
+            index = 0
+            while index < len(recipe.startup_steps):
+                found = index + device.wait_startup_stage(stages[index:]) if staged else index
+                if found == len(recipe.startup_steps):
+                    break
+                action = recipe.startup_steps[found]
+                report(f"首启处理 {found + 1}/{len(recipe.startup_steps)} · {action.label or action.kind}", "capture")
+                previous_action = _capture_step(device, action, found + 1, base, "startup")
+                index = found + 1
+        if recipe.entry_ready:
+            report("正在核验应用启动后的入口页面", "capture")
+            options = {"startup": startup}
+            if recipe.entry_excludes:
+                options["excludes"] = recipe.entry_excludes
+            device.wait_page(recipe.entry_ready, **options)
+            report("启动入口已验收 · " + "、".join(recipe.entry_ready), "capture")
+    except capture.PageWaitError as exc:
+        exc.target = "setup"
+        exc.previous_action = previous_action
+        raise
+    return previous_action
+
+
+def _capture_targets(job, config, base, recipe, device, apk, media, analysis, current, checkpoints, serial, report,
+                     *, startup_receipt=None):
     job_id, operation = job["id"], job["operation"]
     retake = next((index for index, target in enumerate(recipe.targets, 1) if target.id == operation), None)
-    if retake is not None and is_feedback(recipe.targets[retake - 1].model_dump()):
-        raise ValueError("意见反馈页面已从截图目标中排除")
     if operation not in {"auto", "install"} and retake is None:
         raise ValueError("当前配方已更新，请重新选择补拍目标")
     required = recipe.targets[:retake] if retake is not None else recipe.targets
     replay = all(target.ready_labels for target in required)
     if operation in {"auto", "install"} or replay:
-        report("正在安装并启动应用")
-        private_media=[p for p in media if p.name not in device.gallery]
-        if analysis:
-            both={p['value'] for p in analysis['injection'].get('preferences',[]) if p['type']=='file'}
-            private_media.extend(p for p in media if p.name in device.gallery and p.name in both)
-        device.launch(apk,private_media)
-        report(f"已启动 {device.package} · {serial}")
+        receipt = base / "forced-install.json"
+        installed = read(receipt) if config.get("rebuild") and receipt.is_file() else {}
+        batch_apk = {"sha256": device.apk_sha, "serial": serial} if config.get("rebuild") else None
+        force_install = operation == "install" or bool(batch_apk and installed != batch_apk)
+        startup_path = base / "clean-startup.json"
+        install_options = {}
+        if startup_receipt is not None:
+            if startup_receipt["state"] == "pending":
+                install_options["clean_install"] = startup_receipt["avd"]
+            force_install = False
+            startup_receipt.pop("failure", None)
+            startup_receipt["state"] = "installing" if install_options else "relaunching"
+            save(startup_path, startup_receipt)
+        if install_options:
+            report(f"正在卸载截图模拟器上的 {device.package} 并干净安装本批 APK", "device")
+        else:
+            report("正在重新安装本批 APK 并启动应用" if force_install else "正在核对设备 APK 并启动应用", "device")
+        try:
+            install_note = device.launch(apk, _private_media(config, media, analysis), force_install=force_install, **install_options)
+        except (OSError, ValueError) as exc:
+            if startup_receipt is not None:
+                startup_receipt.update(state="failed", failure={"message": str(exc), "stage": "launch"})
+                save(startup_path, startup_receipt)
+            raise
+        if batch_apk and (force_install or install_options):
+            save(receipt, batch_apk)
+        if config.get("mode") and isinstance(device.package, str):
+            from .cleanup import record_install
+            record_install(base, job["serial"], serial, device)
+        report(f"已启动 {device.package} · {serial}" + (f" · {install_note} · 已冷启动进程" if isinstance(install_note, str) else ""))
+        if startup_receipt is not None:
+            startup_receipt["state"] = "launched"
+            save(startup_path, startup_receipt)
         if operation == "install":
             return mark(job_id,"attention","应用已启动，可以选择截图目标补拍")
-        if recipe.setup and analysis and device.first_launch_terms():
-            raise ValueError(capture.FIRST_LAUNCH_TERMS)
+        feedback_path = base / "device-feedback.json"
+        if analysis and feedback_path.is_file():
+            feedback = read(feedback_path)
+            if (feedback.get("applied_fingerprint") == analysis["fingerprint"]
+                    and not feedback.get("live_escalation")
+                    and feedback.get("completed_rounds", 0) < feedback.get("round", 0)):
+                feedback["completed_rounds"] = feedback["round"]
+                save(feedback_path, feedback)
+                report(f"设备正在复验第 {feedback['round']}/{REPAIR_LIMIT} 次模型修订 · 已启动本轮应用", "capture")
+        if (config.get("mode") == "source" and analysis and not recipe.entry_ready
+                and device.advance_capture_welcome() is True):
+            report("已识别并处理截图包首启 Continue 页面，正在验证业务页面", "capture")
         if not replay:
             return mark(job_id,"attention","请按截图计划切换页面并补拍，或完善配方后新建任务")
-        for index, action in enumerate(recipe.setup, 1):
-            report(f"启动准备 {index}/{len(recipe.setup)} · {action.label or '返回'}", "capture")
-            _capture_step(device, action, index)
+        previous_action = None
+        try:
+            previous_action = _reach_entry(recipe, device, base, report,
+                                           startup=config.get("mode") == "source" and bool(analysis))
+        except (OSError, ValueError) as exc:
+            if startup_receipt is not None:
+                startup_receipt.update(state="failed", failure={
+                    "message": str(exc), "stage": "entry",
+                    "visible": list(getattr(exc, "screen_labels", ()))[:40],
+                    "missing": list(getattr(exc, "missing", ())),
+                })
+                save(startup_path, startup_receipt)
+            raise
+        if startup_receipt is not None and recipe.entry_ready:
+            startup_receipt["state"] = "passed"
+            save(startup_path, startup_receipt)
+        try:
+            setup_steps = recipe.setup
+            if recipe.setup_ready and setup_steps:
+                try:
+                    device.wait_page(recipe.setup_ready, timeout=2)
+                except capture.PageWaitError:
+                    pass
+                else:
+                    setup_steps = []
+                    report("已核验本批演示数据，跳过重复写入", "capture")
+            for index, action in enumerate(setup_steps, 1):
+                report(f"启动准备 {index}/{len(recipe.setup)} · {action.label or '返回'}", "capture")
+                previous_action = _capture_step(device, action, index, base, "setup")
+        except (capture.PageWaitError, PickerError) as exc:
+            exc.target = "setup"
+            if not getattr(exc, "previous_action", None):
+                exc.previous_action = previous_action
+            raise
     pending = retake if retake is not None else max(
         (index for index, target in enumerate(recipe.targets, 1)
-         if target.id not in current and not is_feedback(target.model_dump())), default=0)
+         if target.id not in current), default=0)
     for target_index, target in enumerate(recipe.targets, 1):
         if target_index > pending or (not replay and target_index != retake):
             continue
-        excluded = is_feedback(target.model_dump())
-        restoring = excluded or (operation == "auto" and target.id in current) or (retake is not None and target_index < retake)
+        restoring = (operation == "auto" and target.id in current) or (retake is not None and target_index < retake)
         action_text = "重放拍摄路线" if retake is not None else "恢复导航并保留已验截图"
         if not restoring:
             action_text = "补拍" if retake is not None else "采集"
         report(f"{action_text} {target_index}/{len(recipe.targets)} · {target.title}", "capture")
         previous_action = None
         try:
-            if replay:
+            run_steps = replay
+            if replay and target.steps and target.skip_steps_if_ready and target.ready_labels:
+                try:
+                    if target.demo_ready:
+                        device.wait_target(target, timeout=3)
+                    else:
+                        device.wait_page(target.ready_labels, excludes=target.ready_excludes, timeout=3)
+                except capture.PageWaitError:
+                    pass
+                else:
+                    run_steps = False
+                    report(f"{target.title} · 当前页面已通过验收，跳过重复操作", "capture")
+            if run_steps:
                 for step_index, action in enumerate(target.steps, 1):
                     report(f"{target.title} · 操作 {step_index}/{len(target.steps)} · {action.label or '返回'}")
-                    _capture_step(device, action, step_index)
-                    previous_action = {"index": step_index, "kind": action.kind, "label": action.label}
+                    previous_action = _capture_step(device, action, step_index, base, target.id)
             if target.ready_labels:
                 report(f"{target.title} · 等待页面显示 {target.ready_description}")
+            if target.demo_ready:
+                report(f"{target.title} · 验收演示内容 {'、'.join(target.demo_ready)}", "capture")
             if restoring:
                 device.hide_keyboard()
-                if target.ready_excludes:
+                device.foreground()
+                if target.demo_ready:
+                    device.wait_target(target)
+                elif target.ready_excludes:
                     device.wait_page(target.ready_labels, excludes=target.ready_excludes)
                 else:
                     device.wait_page(target.ready_labels)
@@ -744,6 +1529,8 @@ def _capture_targets(job, config, base, recipe, device, apk, media, analysis, cu
             raise
         shot["serial"] = serial
         shot["checkpoint"] = checkpoints[target.id]
+        if revision := config.get("screenshot_review", {}).get("revision"):
+            shot["review_revision"] = revision
         current[target.id] = shot
         save(base/"candidates.json", [current[t.id] for t in recipe.targets if t.id in current])
         report(f"已保存 {target.title} · {shot['width']} × {shot['height']}")
@@ -752,35 +1539,122 @@ def _capture_targets(job, config, base, recipe, device, apk, media, analysis, cu
          "review" if complete else "capture")
 
 
-def _capture_step(device, action, index):
+def _capture_step(device, action, index, base=None, target=None):
+    failure = "selector_missing"
+    observed = {"index": index, "kind": action.kind, "label": action.label}
+    if action.within:
+        observed["within"] = action.within
+    if action.source_ref:
+        observed["source_ref"] = action.source_ref
+    if action.stable_ref:
+        observed["stable_ref"] = action.stable_ref
+    if action.anchor:
+        observed["anchor"] = action.anchor
+    result_markers = action.expect or []
+    skipped = False
     try:
-        device.step(action)
+        if action.skip_if:
+            try:
+                device.wait_page(action.skip_if, timeout=3)
+            except capture.PageWaitError:
+                pass
+            else:
+                skipped = True
+                result_markers = action.skip_if
+                observed["skipped"] = True
+        if not skipped and action.before:
+            failure = "wrong_source_page"
+            try:
+                device.wait_page(action.before, timeout=3 if action.kind == "tap_if_present" else 8)
+            except capture.PageWaitError:
+                if action.kind != "tap_if_present":
+                    raise
+                skipped = True
+                result_markers = []
+            else:
+                observed["before"] = action.before
+            failure = "selector_missing"
+        point = None if skipped else device.step(action)
+        if action.kind == "tap_if_present" and point is None:
+            skipped = True
+            result_markers = []
+        if isinstance(point, tuple):
+            observed["tap_point"] = list(point)
+        if action.expect and not skipped:
+            failure = "import_unconfirmed" if action.kind == "pick_image" else "transition_unconfirmed"
+            try:
+                device.wait_page(action.expect, timeout=6 if action.retry_on else 10)
+            except capture.PageWaitError as failed:
+                if not action.retry_on or not all(marker in failed.screen_labels for marker in action.retry_on):
+                    raise
+                point = device.step(action)
+                if isinstance(point, tuple):
+                    observed["retry_tap_point"] = list(point)
+                device.wait_page(action.expect, timeout=10)
     except (capture.PageWaitError, PickerError) as exc:
-        exc.action = {"index": index, "kind": action.kind, "label": action.label}
+        if failure == "selector_missing" and getattr(exc, "candidate_count", 0) > 1:
+            failure = "selector_ambiguous"
+        exc.action = {**observed, "failure": failure}
+        if action.expect:
+            exc.action["expect"] = action.expect
+        if action.before:
+            exc.action["before"] = action.before
         raise
+    if action.kind == "tap_if_present":
+        observed["skipped"] = point is None
+    if base is not None:
+        base.mkdir(parents=True, exist_ok=True)
+        with (base / "route-trace.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({**observed, "at": now(), "target": target, "verified": result_markers},
+                                    ensure_ascii=False) + "\n")
+    return observed
 
 
 def worker(stop):
     pending_failure = None
-    while not stop.is_set():
-        try:
-            if pending_failure:
-                _record_failure(*pending_failure)
-                pending_failure = None
-            row = _claim_next()
-            if row:
-                try:
-                    process(row)
-                except Exception as exc:
-                    pending_failure = (row, exc)
-                continue
-        except sqlite3.Error:
-            logger.exception("Workstation queue database is temporarily unavailable")
+    next_job = None
+    reserved_retry = None
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="capture-prepare") as preparation:
+        while not stop.is_set():
+            future = None
+            try:
+                if pending_failure:
+                    failed_job, exc = pending_failure
+                    _record_failure(failed_job, exc)
+                    pending_failure = None
+                    status = recovery_status(failed_job["id"])
+                    if status and status["category"] == "page" and status["retry_at"]:
+                        reserved_retry = failed_job["id"]
+
+                if reserved_retry and get(reserved_retry)["state"] not in {"queued", "waiting"}:
+                    reserved_retry = None
+                if reserved_retry:
+                    row = _claim_next(only=reserved_retry)
+                elif next_job:
+                    row = _claim_next(device_retry=True)
+                    if not row:
+                        row, future = next_job
+                        next_job = None
+                else:
+                    row = _claim_next()
+
+                if row:
+                    future = future or preparation.submit(_prepare, row)
+                    try:
+                        if not next_job and not reserved_retry:
+                            following = _claim_next()
+                            if following:
+                                next_job = following, preparation.submit(_prepare, following)
+                        result = future.result()
+                        if result and not stop.is_set():
+                            process(row, result)
+                    except Exception as exc:
+                        pending_failure = row, exc
+                    continue
+            except sqlite3.Error:
+                logger.exception("Workstation queue database is temporarily unavailable")
             wake.wait(1)
             wake.clear()
-            continue
-        wake.wait(1)
-        wake.clear()
 
 
 def deliver(job_id, selected):
@@ -791,7 +1665,12 @@ def deliver(job_id, selected):
         if job["state"] not in {"review","attention"}:
             raise ValueError("请先完成截图采集")
         base = folder(job)
-        items = {s["file"]:s for s in shots(base) if not is_feedback(s)}
+        config = json.loads(job["config"])
+        exclusions = {target["id"] for target in (config.get("recipe") or {}).get("targets", [])
+                      if is_feedback(target)}
+        revision = config.get("screenshot_review", {}).get("revision")
+        items = {s["file"]:s for s in review_candidates(base, job["state"], revision)
+                 if s.get("device_verified") is True or s["target"] not in exclusions}
         if len(selected) not in (4,5) or len(set(selected)) != len(selected) or not set(selected)<=items.keys():
             raise ValueError("请选择 4～5 张不同功能或处理效果的当前候选图")
         # Publish a complete folder in a single rename. Interrupted drafts never become deliveries.
@@ -813,7 +1692,8 @@ def deliver(job_id, selected):
                 shutil.copyfile(base / "bundle" / name,temp/name)
             if (base/"bundle/demo_manifest.json").exists():
                 shutil.copyfile(base/"bundle/demo_manifest.json",temp/"demo_manifest.json")
-            for name, src in (("model_analysis.json",base/"analysis.json"),("injection_plan.json",base/"bundle/injection_plan.json")):
+            for name, src in (("model_analysis.json",base/"analysis.json"),("injection_plan.json",base/"bundle/injection_plan.json"),
+                              ("clean-startup.json", base/"clean-startup.json")):
                 if src.is_file():shutil.copyfile(src,temp/name)
             device=read(base/"device.json") if (base/"device.json").is_file() else {"serial":job["serial"]}
             save(temp/"manifest.json",dict(schema_version=1,project=job["project"],run=job_id,whitepack_batch=json.loads(job["config"]).get("whitepack_batch",""),

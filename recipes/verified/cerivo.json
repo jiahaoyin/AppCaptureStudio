@@ -1,0 +1,13 @@
+{
+  "commit": "8f9cd402a28bd7fca491e634f5e945031b846912",
+  "recipe": {
+    "summary": "查看陶艺角色画廊、角色详情和对话，再进入 Kiln Lab 查看配对评分。",
+    "targets": [
+      {"id":"ai-character-gallery","title":"陶艺角色画廊","evidence":"lib/kiln_gallery/scene/cevkilngallerytxwqhkscene.dart","ready":["CERIVO","Elara Whitmore"]},
+      {"id":"character-portrait","title":"陶艺角色详情","evidence":"lib/vessel_portrait/scene/cevvesselportraitwfnhkscene.dart","ready":["Start Chat","Elara Whitmore"],"steps":[{"kind":"tap","label":"Elara Whitmore","expect":["Start Chat"]}]},
+      {"id":"text-chat","title":"陶艺角色对话","evidence":"lib/glaze_exchange/scene/cevglazeexchangeqhwnkscene.dart","ready":["Say something..."],"steps":[{"kind":"tap","label":"Start Chat","expect":["Say something..."]}]},
+      {"id":"kiln-lab-pairings","title":"窑炉实验室配对","evidence":"lib/kiln_lab/scene/cevkilnlabmxqhwkscene.dart","ready":["Kiln Lab","Discover perfect ceramic pairings","Classic Matcha Set"],"steps":[{"kind":"back"},{"kind":"back","expect":["CERIVO"]},{"kind":"tap","label":"Kiln Lab","expect":["Discover perfect ceramic pairings"]}]},
+      {"id":"pairing-score-card","title":"陶器配对评分","evidence":"lib/kiln_lab/scene/cevkilnpairingportraitwqhnkscene.dart","ready":["Score Card"],"steps":[{"kind":"tap","label":"Classic Matcha Set","expect":["Score Card"]}]}
+    ]
+  }
+}

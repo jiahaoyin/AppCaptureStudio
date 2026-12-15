@@ -1,4 +1,5 @@
 """Read the local Fusion application catalogue and call its active model configuration."""
+import hashlib
 import json
 import os
 import subprocess
@@ -6,40 +7,94 @@ import sys
 import re
 import time
 import threading
+from queue import Empty, Queue
+from datetime import datetime, timezone
 from pathlib import Path
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from .common import run, tool
 
-BASE='http://127.0.0.1:12345'
+LOCAL_BASE = 'http://127.0.0.1:12345'
+BASE = os.environ.get('APPCAPTURE_FUSION_URL', '').strip().rstrip('/') or LOCAL_BASE
 OWNER=Path(os.environ.get('APPCAPTURE_FUSION_ROOT', 'D:/Work/LogoGen-Fusion')).resolve()
+CAPTURE_CATALOG_PATH = "/api/platform/whitepack/capture-catalog"
 _catalog_lock=threading.Lock()
 _snapshot=None
 _expires=0.0
+CATALOG_REFRESH_SECONDS = 30
 _whitepack_sync_lock=threading.Lock()
 _whitepack_sync_task=None
 _whitepack_sync_started=0.0
 
 
-def get(path,params=None):
+class LogoGenHTTPError(ValueError):
+    def __init__(self, path, status):
+        self.status = status
+        super().__init__(f"LogoGen 接口 {path} 读取失败：{status}")
+
+
+class LogoGenConnectionError(ValueError):
+    pass
+
+
+def get(path, params=None, *, timeout=20):
     url=BASE+path+('?' + urlencode(params) if params else '')
     try:
-        with urlopen(url,timeout=20) as response:
+        with urlopen(url,timeout=timeout) as response:
             return json.load(response)
-    except (OSError,ValueError) as exc:
-        raise ValueError(f'LogoGen 接口 {path} 读取失败：{getattr(exc,"code",type(exc).__name__)}') from None
+    except HTTPError as exc:
+        exc.close()
+        raise LogoGenHTTPError(path, exc.code) from None
+    except OSError as exc:
+        raise LogoGenConnectionError(f'LogoGen 接口 {path} 读取失败：{type(exc).__name__}') from None
+    except ValueError as exc:
+        raise ValueError(f'LogoGen 接口 {path} 响应无法解析：{type(exc).__name__}') from None
 
 
-def owner_call(request, *, timeout=345):
+def owner_call(request, *, timeout=None, on_delta=None):
+    if timeout is None:
+        from .fusion_runtime import ANALYSIS_REQUEST_TIMEOUT
+        timeout = 2 * ANALYSIS_REQUEST_TIMEOUT + 25 if request["operation"] in {"analyze", "agent_chat"} else 345
     python=OWNER/'.venv'/('Scripts/python.exe' if os.name=='nt' else 'bin/python')
     if not python.is_file(): raise ValueError('请设置 APPCAPTURE_FUSION_ROOT 为当前 LogoGen 项目目录')
     env={**os.environ,'PYTHONIOENCODING':'utf-8'}
+    command = [str(python), str(Path(__file__).with_name('fusion_runtime.py'))]
+    options = dict(text=True, encoding="utf-8", cwd=OWNER, env=env,
+                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if on_delta:
+        deadline = time.monotonic() + timeout
+        lines = Queue()
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, **options) as process:
+            def receive():
+                for line in process.stdout:
+                    lines.put(line)
+                lines.put(None)
+
+            threading.Thread(target=receive, daemon=True).start()
+            try:
+                json.dump({**request, "stream_reply": True}, process.stdin)
+                process.stdin.close()
+                while True:
+                    line = lines.get(timeout=max(0, deadline - time.monotonic()))
+                    if line is None:
+                        raise ValueError("LogoGen 流式请求未收到最终结果")
+                    frame = json.loads(line)
+                    if "delta" in frame:
+                        on_delta(frame["delta"])
+                    elif frame.get("ok"):
+                        return frame["data"]
+                    else:
+                        raise ValueError(frame.get("message") or "模型流式响应异常")
+            except Empty:
+                raise ValueError("LogoGen 模型请求超时") from None
+            finally:
+                if process.poll() is None:
+                    process.terminate()
     try:
-        response=subprocess.run([str(python),str(Path(__file__).with_name('fusion_runtime.py'))],input=json.dumps(request),
-              text=True,encoding='utf-8',cwd=OWNER,capture_output=True,env=env,timeout=timeout,
-              creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        response=subprocess.run(command,input=json.dumps(request),capture_output=True,timeout=timeout,**options)
     except subprocess.TimeoutExpired:
         raise ValueError('LogoGen 模型请求超时') from None
     if response.returncode:raise ValueError('LogoGen 运行环境未能启动')
@@ -49,8 +104,24 @@ def owner_call(request, *, timeout=345):
     return result['data']
 
 
-def channels():
-    return [{k:r.get(k) for k in ('key','label','model','ready')} for r in get('/api/settings/apis').get('text',[])]
+def model_settings(*, catalog_from_local=False):
+    if not catalog_from_local or BASE != LOCAL_BASE:
+        try:
+            return get("/api/settings/apis", timeout=3)
+        except (LogoGenConnectionError, LogoGenHTTPError) as exc:
+            if BASE != LOCAL_BASE or isinstance(exc, LogoGenHTTPError) and exc.status != 503:
+                raise
+    return owner_call({"operation": "capture_model_settings"}, timeout=8)
+
+
+def channels(*, details=None):
+    return [
+        {**{k: row.get(k) for k in ("key", "label", "model", "ready")},
+         "route_fingerprint": hashlib.sha256(
+             json.dumps([row.get("api_base"), row.get("source")], sort_keys=True).encode()
+         ).hexdigest()}
+        for row in (model_settings() if details is None else details).get("text", [])
+    ]
 
 
 def batch_action(action, payload):
@@ -87,9 +158,10 @@ def material_status():
     return result
 
 
-def image_routes():
+def image_routes(*, details=None):
     from .preferences import current
-    details=get('/api/settings/apis')
+    if details is None:
+        details = model_settings()
     pure=[{k:r.get(k) for k in ('provider','label','model','ready')}
           for r in details.get('image',[]) if r.get('provider') in
           {'responses','openai_images','openai_official','p521403','ark'}]
@@ -99,25 +171,111 @@ def image_routes():
     return dict(choices=pure, selected=override, platform_default=default, active=route)
 
 
-def catalog(fresh=False):
-    global _snapshot,_expires
+def _read_catalog():
+    connection_warning = ""
+    try:
+        snap = get(CAPTURE_CATALOG_PATH, timeout=3)
+    except (LogoGenConnectionError, LogoGenHTTPError) as exc:
+        if isinstance(exc, LogoGenHTTPError) and exc.status == 404:
+            snap = get("/api/platform/whitepack/snapshot")
+            groups = get("/api/platform/month-batches")
+        elif BASE == LOCAL_BASE and (isinstance(exc, LogoGenConnectionError) or exc.status == 503):
+            try:
+                snap = owner_call({"operation": "capture_catalog"}, timeout=8)
+            except (RuntimeError, OSError, ValueError) as fallback:
+                raise ValueError(f"{exc}；主站本地目录也未能读取：{fallback}") from None
+            groups = snap.get("groups") if isinstance(snap, dict) else None
+            connection_warning = "主站 HTTP 暂不可用，已从 LogoGen 本地快照读取"
+        else:
+            raise
+    else:
+        groups = snap.get("groups") if isinstance(snap, dict) else None
+    if not isinstance(snap, dict) or not isinstance(snap.get("rows"), list) or not isinstance(groups, dict) or not all(
+        isinstance(groups.get(field), list) for field in ("months", "apps", "legacy")
+    ):
+        raise ValueError("12345 白包批次返回格式无效")
+
+    batches = groups["legacy"]
+    scopes = []
+    memberships = {}
+    legacy_names = {}
+    for batch in batches:
+        scopes.append({"id": batch["id"], "name": batch["name"], "group": "历史批次"})
+        for app in batch["apps"]:
+            key = app_key(app)
+            memberships.setdefault(key, []).append(batch["id"])
+            legacy_names.setdefault(key, []).append(batch["name"])
+    labels = {}
+    if groups.get("source_ready"):
+        for month in groups["months"]:
+            key, label = month["month"], month["label"]
+            scopes.append({"id": f"month:{key}", "name": label, "group": "归属月份"})
+            if key:
+                scopes.append({"id": f"unassigned:{key}", "name": "待分批", "group": label})
+            for batch in month["batches"]:
+                scopes.append({"id": batch["id"], "name": batch["name"], "group": label})
+                labels[batch["id"]] = f"{label} / {batch['name']}"
+        for app in groups["apps"]:
+            if not app.get("in_whitepack") or app.get("conflict"):
+                continue
+            month, batch_id = app["month"], app["batch_id"]
+            member = memberships.setdefault(app_key(app["app_name"]), [])
+            member.append(f"month:{month}")
+            if batch_id in labels:
+                member.append(batch_id)
+            elif month:
+                member.append(f"unassigned:{month}")
+    rows = []
+    counts = dict.fromkeys((scope["id"] for scope in scopes), 0)
+    source_mismatch = snap.get("source_mismatch")
+    for raw in [] if source_mismatch else snap["rows"]:
+        if not raw.get("app_name"):
+            continue
+        row = {key: raw.get(key) for key in ("app_name", "feishu_record_id", "feishu_duplicate_count",
+                                             "code", "package_name", "repo_version", "branch")}
+        key = app_key(row["app_name"])
+        row["batch_ids"] = memberships.get(key, [])
+        row["batches"] = legacy_names.get(key, [])
+        row["development_batch"] = next((labels[ident] for ident in row["batch_ids"] if ident in labels), "")
+        for ident in row["batch_ids"]:
+            if ident in counts:
+                counts[ident] += 1
+        rows.append(row)
+    return {
+        "rows": rows, "batches": batches,
+        "batch_scopes": [{**scope, "count": counts[scope["id"]]} for scope in scopes],
+        "batch_synced_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "batch_warning": "；".join(filter(None, (connection_warning, groups.get("source_warning")))),
+        "catalog_from_local": bool(connection_warning),
+        "built_at": None if source_mismatch else snap.get("built_at"), "stale": snap.get("stale"),
+    }
+
+
+def catalog(fresh=False, *, allow_stale=False):
+    global _snapshot, _expires
     with _catalog_lock:
-        if _snapshot and not fresh and time.monotonic()<_expires:return _snapshot
-        snap=get('/api/platform/whitepack/snapshot'); rows=[]
-        for r in snap.get('rows',[]):
-            if r.get('app_name'):
-                rows.append({k:r.get(k) for k in ('app_name','feishu_record_id','feishu_duplicate_count','code','package_name','repo_version','branch')})
-        batches=batch_action('list',{}).get('batches',[])
-        memberships={}
-        for batch in batches:
-            for name in batch.get('apps',[]):
-                memberships.setdefault(app_key(name),[]).append(batch['name'])
-        for row in rows:
-            row['batches']=memberships.get(app_key(row['app_name']),[])
-        _snapshot={'rows':rows,'batches':[{k:b.get(k) for k in ('name','apps','count')} for b in batches],
-                   'built_at':snap.get('built_at'),'stale':snap.get('stale')}
-        _expires=time.monotonic()+30
+        if _snapshot is not None and not fresh and time.monotonic() < _expires:
+            return _snapshot
+        try:
+            snapshot = _read_catalog()
+        except (KeyError, TypeError, ValueError) as exc:
+            message = str(exc) if isinstance(exc, ValueError) else "12345 白包批次返回格式无效"
+            if allow_stale and _snapshot is not None:
+                return {**_snapshot, "batch_sync_error": message}
+            raise ValueError(message) from exc
+        _snapshot = snapshot
+        _expires = time.monotonic() + CATALOG_REFRESH_SECONDS
         return _snapshot
+
+
+def catalog_worker(stop):
+    while not stop.is_set():
+        try:
+            catalog()
+        except ValueError:
+            # Keep the last complete snapshot available to the page during an outage.
+            pass
+        stop.wait(CATALOG_REFRESH_SECONDS)
 
 
 def refresh_whitepack_if_needed(snapshot, *, requested=False):
@@ -176,7 +334,16 @@ def resolve_project(directory):
 
 
 def context(record,override=''):
-    row=identity(record); meta=get('/api/platform/whitepack/results',{'app_name':row['app_name']})
+    row = identity(record)
+    document = owner_call({'operation': 'document', 'name': row['app_name']})
+    meta = {}
+    if not override or not document.get('text'):
+        if BASE == LOCAL_BASE:
+            meta = owner_call({'operation': 'capture_metadata', 'name': row['app_name'],
+                               'record': record, 'need_directory': not override,
+                               'need_document': not document.get('text')}, timeout=12)
+        else:
+            meta = get('/api/platform/whitepack/results', {'app_name': row['app_name']})
     location=override or meta.get('local_repo_directory')
     if not location:
         roots=os.environ.get('APPCAPTURE_REPOS','D:/Work/target-app;D:/SDK-update').split(';')
@@ -191,7 +358,7 @@ def context(record,override=''):
                     except (ValueError,OSError):pass
         if len(matches)==1:location=str(matches.pop())
     source=resolve_project(location)
-    document=owner_call({'operation':'document','name':row['app_name']}); fallback=meta.get('doc') or {}
+    fallback = meta.get('doc') or {}
     if not document.get('text') and fallback.get('text'):
         document={'text':fallback['text'][:6000],'source':'白包 Android 文档','record':record}
     # Use the per-app SDK selected by Flutter tooling when present.

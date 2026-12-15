@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import os
@@ -8,8 +9,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlparse
 
-from fastapi import Body, FastAPI, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi import Body, FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -17,11 +18,11 @@ from . import workflow as flow
 from .build import CAPTURE_FLUTTER_VERSION, flutter_path, source_info
 from .capture import devices
 from .common import DATA, ROOT, read, save
-from .models import Batch, Project
-from . import notifications
+from .models import Batch, Project, ScreenshotReview
+from . import agent, cleanup, fusion, notifications
 
 UI_DIR = ROOT / "web"
-UI_ASSETS = ("appearance.js", "style.css", "app.js")
+UI_ASSETS = ("appearance.js", "style.css", "app.js", "conversation-components.bundle.js")
 UI_ASSET_PATHS = frozenset(f"/{name}" for name in UI_ASSETS)
 REVALIDATE = "no-cache, must-revalidate"
 
@@ -39,11 +40,18 @@ async def lifespan(app):
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         flow.init()
         notifications.init()
+        cleanup.init()
         stop = threading.Event()
         thread = threading.Thread(target=flow.worker,args=(stop,),daemon=True)
         notice_thread = threading.Thread(target=notifications.worker,args=(stop,),name="capture-feishu",daemon=True)
+        cleanup_thread = threading.Thread(target=cleanup.worker,args=(stop,),name="capture-cleanup",daemon=True)
+        catalog_thread = threading.Thread(target=fusion.catalog_worker,args=(stop,),name="capture-catalog",daemon=True)
+        agent_thread = threading.Thread(target=agent.worker, args=(stop,), name="capture-agent", daemon=True)
         thread.start()
         notice_thread.start()
+        cleanup_thread.start()
+        catalog_thread.start()
+        agent_thread.start()
         try:
             yield
         finally:
@@ -51,6 +59,9 @@ async def lifespan(app):
             flow.wake.set()
             thread.join()
             notice_thread.join()
+            cleanup_thread.join()
+            catalog_thread.join()
+            agent_thread.join()
 
 
 app = FastAPI(title="AppCapture Studio",lifespan=lifespan,docs_url=None,redoc_url=None)
@@ -60,6 +71,11 @@ app.add_middleware(TrustedHostMiddleware,allowed_hosts=["localhost","127.0.0.1",
 @app.middleware("http")
 async def local_requests(request: Request, next_handler):
     origin = request.headers.get("origin")
+    if request.url.path.startswith("/api/agent/") and (
+        request.client is None or request.client.host not in {"127.0.0.1", "::1"}
+        or request.headers.get("sec-fetch-site") == "cross-site"
+    ):
+        return JSONResponse({"detail": "应用对话限本机工作站访问"}, 403)
     if request.url.path == "/api/internal/feishu/decision" and request.method == "POST":
         if origin is not None or request.client is None or request.client.host not in {"127.0.0.1","::1"}:
             return JSONResponse({"detail":"审批回调仅接受本地服务"},403)
@@ -69,6 +85,8 @@ async def local_requests(request: Request, next_handler):
     response = await next_handler(request)
     if request.url.path in UI_ASSET_PATHS:
         response.headers["Cache-Control"] = REVALIDATE
+    elif request.url.path.startswith("/api/agent/"):
+        response.headers["Cache-Control"] = "no-store"
     return response
 
 
@@ -82,13 +100,95 @@ def bad_input(request, exc):
 def state():
     with flow.db() as c:
         projects = [dict(id=r["id"],**json.loads(r["config"])) for r in c.execute("SELECT * FROM projects ORDER BY rowid DESC")]
-        jobs = [dict(r) for r in c.execute("SELECT id,project,name,state,note,created,serial FROM jobs ORDER BY rowid DESC")]
+        jobs = [dict(r) for r in c.execute("""
+            SELECT j.id,j.project,j.name,j.state,j.note,j.created,j.serial,
+                   COALESCE(e.at,j.created) AS updated_at,e.seq AS event_seq
+            FROM jobs j
+            LEFT JOIN job_events e ON e.seq=(
+                SELECT seq FROM job_events WHERE job=j.id ORDER BY seq DESC LIMIT 1
+            )
+            ORDER BY j.rowid DESC
+        """)]
     return dict(projects=projects,jobs=jobs,root=str(DATA))
 
 
 @app.get("/api/status")
 def status():
     return {"service":"appcapture-studio","version":3}
+
+
+@app.get("/api/agent/{project}")
+def agent_conversation(project: str, after: int = Query(0, ge=0), before: int = Query(0, ge=0)):
+    result = agent.events(project, after=after, before=before)
+    if result is None:
+        raise HTTPException(404, "应用不存在")
+    return result
+
+
+@app.get("/api/agent/{project}/events/{event}")
+def agent_event(project: str, event: int):
+    result = agent.event_content(project, event)
+    if result is None:
+        raise HTTPException(404, "对话记录不存在")
+    return {"content": result}
+
+
+@app.get("/api/agent/{project}/stream")
+async def agent_stream(request: Request, project: str, after: int = Query(0, ge=0)):
+    last = request.headers.get("last-event-id", "")
+    if re.fullmatch(r"\d{1,18}", last):
+        after = max(after, int(last))
+    if await asyncio.to_thread(agent.events, project, after=after) is None:
+        raise HTTPException(404, "应用不存在")
+
+    async def events():
+        cursor = after
+        pending = None
+        idle = 0
+        while not await request.is_disconnected():
+            page = await asyncio.to_thread(agent.events, project, after=cursor)
+            if page is None:
+                return
+            for item in page["events"]:
+                cursor = item["id"]
+                yield f"id: {cursor}\nevent: message\ndata: {json.dumps(item, ensure_ascii=False)}\n\n"
+            if pending != page["pending"]:
+                pending = page["pending"]
+                yield f"event: pending\ndata: {pending}\n\n"
+            idle += 1
+            if idle % 10 == 0:
+                yield ": heartbeat\n\n"
+            if not page["more"]:
+                await asyncio.sleep(1)
+
+    return StreamingResponse(events(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
+
+
+@app.get("/api/agent/{project}/jobs/{job_id}/frame")
+def agent_failure_frame(project: str, job_id: str):
+    from .common import child, sha
+
+    job = flow.get(job_id)
+    if job["project"] != project:
+        raise HTTPException(404, "没有本批次的失败截图")
+    base = flow.folder(job)
+    incident = base / "navigation-failure.json"
+    frame = read(incident).get("frame") if incident.is_file() else None
+    digest = frame.get("sha256") if isinstance(frame, dict) else None
+    if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise HTTPException(404, "没有本批次的失败截图")
+    path = child(base, f"failure-frames/{digest}.jpg")
+    if not path.is_file() or sha(path) != digest:
+        raise HTTPException(404, "失败截图无法校验")
+    return FileResponse(path, media_type="image/jpeg")
+
+
+@app.post("/api/agent/{project}")
+def send_agent_message(project: str, message: str = Body(min_length=1, max_length=4000),
+                       guidance: bool = Body(False), request_id: str = Body(pattern=r"^[a-zA-Z0-9-]{8,80}$")):
+    if not message.strip():
+        raise ValueError("请输入消息")
+    return {"turn": agent.submit(project, message.strip(), guidance, request_id)}
 
 
 @app.get("/api/notifications/feishu")
@@ -104,18 +204,41 @@ def feishu_settings():
 @app.post("/api/internal/feishu/decision", include_in_schema=False)
 def feishu_decision(request: Request, job_id: str = Body(), event_id: str = Body(), action: str = Body()):
     scheme, _, token = request.headers.get("Authorization","").partition(" ")
-    outcome = notifications.decide(job_id,event_id,action,token) if scheme.lower()=="bearer" else "denied"
+    decision = cleanup.decide if action in {"uninstall", "keep"} else notifications.decide
+    outcome = decision(job_id,event_id,action,token) if scheme.lower()=="bearer" else "denied"
     if outcome == "denied":
         return JSONResponse({"detail":"审批凭据无效"},403)
     return {"status":outcome}
 
 
+@app.get("/api/cleanup")
+def cleanup_recent():
+    return cleanup.dashboard()
+
+
+@app.post("/api/cleanup/scan")
+def cleanup_scan():
+    return {"candidates": cleanup.scan()}
+
+
+@app.post("/api/cleanup/approve")
+def cleanup_approve(ids: list[int] = Body(embed=True)):
+    cleanup.approve(ids)
+    return {"status": "queued"}
+
+
 @app.get("/api/fusion")
 def fusion_catalog(fresh: bool=False):
-    from . import fusion
-    snapshot = fusion.catalog(fresh=True)
-    return {**snapshot,"channels":fusion.channels(),"images":fusion.image_routes(),
-            "upstream_sync":fusion.refresh_whitepack_if_needed(snapshot,requested=fresh)}
+    snapshot = fusion.catalog(fresh=fresh, allow_stale=True)
+    if snapshot.get("batch_sync_error"):
+        return snapshot
+    try:
+        details = fusion.model_settings(catalog_from_local=snapshot.get("catalog_from_local", False))
+        settings = {"channels": fusion.channels(details=details), "images": fusion.image_routes(details=details)}
+    except ValueError:
+        settings = {"settings_error": "暂时无法读取平台模型配置"}
+    upstream = "等待主站连接恢复" if snapshot.get("catalog_from_local") else fusion.refresh_whitepack_if_needed(snapshot, requested=fresh)
+    return {**snapshot, **settings, "upstream_sync": upstream}
 
 
 @app.get("/api/fusion/material-status")
@@ -148,19 +271,24 @@ def manage_batch(action: str=Body(), name: str=Body(), records: list[str]=Body(d
 
 @app.post("/api/settings/production")
 def production_settings(image_provider: str=Body(default=None), emulator_path: str=Body(default=None),
-                        default_avd: str=Body(default=None)):
+                        default_avd: str=Body(default=None), dedicated_capture_avd: str=Body(default=None)):
     from . import fusion, avd, preferences
     values={}
     if image_provider is not None:
         if image_provider and image_provider not in {r['provider'] for r in fusion.image_routes()['choices'] if r['ready']}:
             raise ValueError("所选文生图渠道不可用")
         values["image_provider"]=image_provider
-    if emulator_path is not None or default_avd is not None:
+    if any(value is not None for value in (emulator_path, default_avd, dedicated_capture_avd)):
         exe=avd.executable(emulator_path)
-        name=preferences.current()['default_avd'] if default_avd is None else default_avd
-        if name and name not in avd.saved_names(exe):raise ValueError("指定 AVD 不在本机列表中")
+        current=preferences.current()
+        available=set(avd.saved_names(exe))
+        name=current['default_avd'] if default_avd is None else default_avd
+        dedicated=current['dedicated_capture_avd'] if dedicated_capture_avd is None else dedicated_capture_avd
+        if name and name not in available:raise ValueError("指定 AVD 不在本机列表中")
+        if dedicated and dedicated not in available:raise ValueError("专用截图 AVD 不在本机列表中")
         if emulator_path is not None:values['emulator_path']=emulator_path
         values['default_avd']=name
+        values['dedicated_capture_avd']=dedicated
     return preferences.update(**values)
 
 
@@ -243,7 +371,7 @@ def environment():
     except (ValueError, OSError) as exc:
         flutter = str(exc)
     return dict(devices=connected,error=error,avds=virtual,settings=preferences.current(),
-                tools={"git":shutil.which("git"), f"FVM Flutter {CAPTURE_FLUTTER_VERSION}":flutter, "adb":shutil.which("adb")},
+                tools={"git":shutil.which("git"), f"Flutter {CAPTURE_FLUTTER_VERSION}":flutter, "adb":shutil.which("adb")},
                 flutter_version=CAPTURE_FLUTTER_VERSION,
                 data=str(DATA),free_gb=round(shutil.disk_usage(DATA).free/2**30,1))
 
@@ -288,7 +416,17 @@ def job_detail(key):
     job = flow.get(key)
     base = flow.folder(job)
     config = json.loads(job.pop("config"))
-    candidates = flow.shots(base)
+    review = config.get("screenshot_review", {})
+    revision = review.get("revision")
+    candidates = flow.review_candidates(base, job["state"], revision)
+    previous = []
+    if revision and job["state"] != "delivered":
+        archived = [shot for shot in flow.archived_candidates(base)
+                    if shot.get("review_revision") != revision and flow.candidate_path(base, shot)]
+        if archived:
+            previous_revision = archived[-1].get("review_revision")
+            previous = list({shot["target"]: shot for shot in archived
+                             if shot.get("review_revision") == previous_revision}.values())
     if job["state"]=="delivered":
         approved = {s["sha256"] for s in read(base/"delivery/manifest.json")["screenshots"]}
         candidates = [s for s in candidates if s["sha256"] in approved]
@@ -315,8 +453,15 @@ def job_detail(key):
             """SELECT count(*) FROM jobs WHERE state='queued' AND rowid <= (SELECT rowid FROM jobs WHERE id=?)""",
             (key,)).fetchone()[0] if job["state"]=="queued" else None
     events = flow.job_events(key)
+    receipt = base / "clean-startup.json"
+    startup = read(receipt) if receipt.is_file() else {}
+    incident = startup.get("failure", {})
+    startup_issue = incident.get("message") if startup.get("state") == "failed" else None
     return dict(**job,targets=targets,commit=config.get("commit"),
-                summary=recipe.get("summary",""),source=config.get("source",""),dirty=config.get("dirty"),
+                summary=recipe.get("summary",""),recipe=recipe,source=config.get("source",""),dirty=config.get("dirty"),
+                screenshot_review={k: review[k] for k in ("decision", "note") if k in review},
+                previous_shots=previous,
+                startup_issue=startup_issue,
                 platform=config.get("platform",{}).get("record"),analysis=analysis,
                 recovery=flow.recovery_status(key),feishu=notifications.latest(key),
                 events=events,queue_position=queue_position,build_log=tail,has_build_log=log.is_file(),
@@ -332,6 +477,18 @@ def job_detail(key):
 def resume(key, operation: str = Body(), serial: str = Body()):
     flow.requeue(key,operation,serial)
     return {"id":key}
+
+
+@app.post("/api/jobs/{key}/cancel")
+def cancel_job(key):
+    return {"id": key, "state": flow.cancel(key)}
+
+
+@app.post("/api/jobs/{key}/review")
+def review_job(key: str, review: ScreenshotReview):
+    state = flow.review_screenshots(key, review.decision, review.note, review.recipe,
+                                   expected_event=review.expected_event)
+    return {"id": key, "state": state}
 
 
 @app.post("/api/jobs/{key}/deliver")
@@ -372,7 +529,12 @@ def sync_delivery(key, confirmed: str = ""):
 def artifact(key,name):
     job = flow.get(key)
     base = flow.folder(job)
-    paths = {s["file"]:base/"raw"/s["file"] for s in flow.shots(base)}
+    if name.endswith(".png"):
+        for shot in [*flow.shots(base), *flow.archived_candidates(base)]:
+            if shot.get("file") == name and (image := flow.candidate_path(base, shot)):
+                return FileResponse(image)
+        raise ValueError("产物尚未生成")
+    paths = {}
     for file in ("capture.apk","build_attestation.json","capture_plan.json","product_profile.json"):
         paths[file] = base/"bundle"/file
     paths["build.log"] = base/"build.log"

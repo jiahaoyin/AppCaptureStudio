@@ -1,0 +1,13 @@
+{
+  "commit": "44899fc3ff70fd61bc09240537c3e183e61c778b",
+  "recipe": {
+    "summary": "从画廊进入调色实验室，查看预设与和谐度报告，再打开画家档案和对话页面。",
+    "targets": [
+      {"id":"studio-gallery","title":"艺术家画廊","evidence":"lib/exhibithall/colexhibithallgallerywpjnk.dart","ready":["Studio Gallery","Elayne Whitfield"]},
+      {"id":"palette-lab","title":"调色实验室与预设","evidence":"lib/chromalab/colchromalabpalettemhjnk.dart","ready":["Palette Lab","Monet's Garden"],"steps":[{"kind":"tap","label":"Palette Lab","expect":["Monet's Garden"]}]},
+      {"id":"palette-detail","title":"调色板和谐度报告","evidence":"lib/chromalab/colswatchrevealvrjnkdetail.dart","ready":["Monet's Garden","Harmony Score"],"steps":[{"kind":"tap","label":"Monet's Garden","expect":["Harmony Score"]}]},
+      {"id":"artist-detail","title":"水彩画家档案","evidence":"lib/muralreveal/colmuralrevealportraitwpjnk.dart","ready":["Elayne Whitfield","Watercolor Tonalist"],"steps":[{"kind":"back","expect":["Palette Lab","Monet's Garden"]},{"kind":"tap","label":"Gallery","expect":["Studio Gallery"]},{"kind":"tap","label":"Elayne Whitfield","expect":["Watercolor Tonalist"]}]},
+      {"id":"artist-chat","title":"水彩画家对话","evidence":"lib/converseink/colconverseinkchamberqwjnk.dart","ready":["Elayne Whitfield","Say something..."],"steps":[{"kind":"tap","label":"Start Chat","expect":["Say something..."]}]}
+    ]
+  }
+}

@@ -1,0 +1,148 @@
+{
+  "commit": "f24a13d3df95226d0079b2013e9e13525b609c0e",
+  "resources": [
+    {
+      "name": "trail-running-shoes.png",
+      "kind": "illustration",
+      "text": "Editorial product photograph of a pair of well-used olive-green and clay-colored trail running shoes resting on a pale oak floor beside a folded charcoal microfiber towel, one shoe turned to show dusty tread, soft morning window light from the left, restrained sage and warm beige palette, shallow depth of field, realistic, natural, no people, no text, no logo, no app interface, square composition.",
+      "delivery": "gallery"
+    }
+  ],
+  "recipe": {
+    "summary": "启动后进入 Supply Shelf，滚动到设置区通过 Add Joyvia Item 打开新增物品表单，创建保养间隔为 12 次使用的 Trail Shoe；保存后切回看板查看倒计时卡片；进入物品详情从系统相册导入跑鞋养护照片；最后经 Service Trail 的 + Log 打开服务记录编辑器。",
+    "setup": [],
+    "targets": [
+      {
+        "id": "add-item-form",
+        "title": "新增物品与保养间隔",
+        "evidence": "lib/lzidf_joyvia/lzidf_joyvia_hub/lzidf_add_joyvia_sheet.dart",
+        "ready": [
+          "Add Joyvia Item",
+          "Service interval (uses)"
+        ],
+        "ready_excludes": [],
+        "skip_steps_if_ready": false,
+        "steps": [
+          {
+            "kind": "tap",
+            "label": "icon:add",
+            "expect": [
+              "Add Joyvia Item",
+              "Service interval (uses)"
+            ],
+            "before": [
+              "Joyvia Board",
+              "Log Service"
+            ],
+            "within": "LzidfJoyviaBoard"
+          },
+          {
+            "kind": "fill",
+            "label": "Your joyvia piece name",
+            "value": "Trail Shoe",
+            "expect": [
+              "Trail Shoe"
+            ]
+          },
+          {
+            "kind": "hide_keyboard",
+            "label": ""
+          }
+        ]
+      },
+      {
+        "id": "board-countdown",
+        "title": "看板使用次数倒计时",
+        "evidence": "lib/lzidf_joyvia/lzidf_joyvia_hub/lzidf_joyvia_board.dart",
+        "ready": [
+          "Joyvia Board",
+          "Trail Shoe"
+        ],
+        "ready_excludes": [],
+        "skip_steps_if_ready": false,
+        "steps": [
+          {
+            "kind": "tap",
+            "label": "Add",
+            "expect": [
+              "Joyvia Board",
+              "Trail Shoe"
+            ],
+            "before": [
+              "Add Joyvia Item",
+              "Service interval (uses)"
+            ],
+            "within": "LzidfAddJoyviaSheet"
+          }
+        ]
+      },
+      {
+        "id": "item-photo",
+        "title": "物品详情相册照片",
+        "evidence": "lib/lzidf_joyvia/lzidf_joyvia_hub/lzidf_item_detail.dart",
+        "ready": [
+          "Gallery",
+          "Delete photo"
+        ],
+        "ready_excludes": [],
+        "skip_steps_if_ready": false,
+        "steps": [
+          {
+            "kind": "tap",
+            "label": "Trail Shoe",
+            "expect": [
+              "Gallery"
+            ],
+            "within": "InkWell",
+            "match_index": 1
+          },
+          {
+            "kind": "tap",
+            "label": "Gallery"
+          },
+          {
+            "kind": "pick_image",
+            "label": "trail-running-shoes.png"
+          }
+        ]
+      },
+      {
+        "id": "service-composer",
+        "title": "服务记录编辑器",
+        "evidence": "lib/lzidf_joyvia/lzidf_service_flow/lzidf_service_composer.dart",
+        "ready": [
+          "Quick Action Logger",
+          "Joyvia item"
+        ],
+        "ready_excludes": [],
+        "skip_steps_if_ready": false,
+        "steps": [
+          {
+            "kind": "back",
+            "label": "",
+            "expect": [
+              "Joyvia Board",
+              "Log Service"
+            ]
+          },
+          {
+            "kind": "tap",
+            "label": "Log Service",
+            "expect": [
+              "Quick Action Logger",
+              "Joyvia item"
+            ],
+            "before": [
+              "Joyvia Board",
+              "Log Service"
+            ]
+          }
+        ]
+      }
+    ],
+    "entry_ready": [
+      "Joyvia Board",
+      "Log Service"
+    ]
+  }
+}

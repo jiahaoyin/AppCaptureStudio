@@ -1,0 +1,16 @@
+{
+  "name": "appcapture-studio-ui",
+  "private": true,
+  "scripts": {
+    "build": "esbuild web/conversation-components.js --bundle --minify --legal-comments=linked --format=esm --outfile=web/conversation-components.bundle.js"
+  },
+  "dependencies": {
+    "@loquix/core": "0.6.0",
+    "dompurify": "3.5.1",
+    "lit": "3.3.2",
+    "marked": "18.4.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.27.1"
+  }
+}

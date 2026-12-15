@@ -3,7 +3,7 @@ import threading
 from .common import DATA, read, save
 
 _LOCK = threading.Lock()
-_DEFAULTS = {'image_provider':'', 'emulator_path':'', 'default_avd':''}
+_DEFAULTS = {'image_provider':'', 'emulator_path':'', 'default_avd':'', 'flutter_sdk':'', 'dedicated_capture_avd':''}
 
 
 def current():

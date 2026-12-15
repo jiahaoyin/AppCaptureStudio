@@ -2,18 +2,45 @@ import hashlib
 import io
 import json
 import re
+import shlex
 import subprocess
 import time
+import unicodedata
 import uuid
 import xml.etree.ElementTree as ET
 
 from PIL import Image, ImageChops, ImageStat
 
 from .common import run, sha, tool
-from .models import FEEDBACK_PAGE
+from .models import Action, FEEDBACK_PAGE, REPORT_ACTION
 
 FIRST_LAUNCH_TERMS = "应用首启条款待确认。请在模拟器内核对并处理条款页，然后授权继续采集。"
 FEEDBACK_FORM_FIELDS = {"submit", "send", "description", "enter details...", "提交", "发送", "问题描述"}
+EXACT_MARKERS = ("icon:", "widget:", "source:", "key:", "semantics:", "checkbox:", "enabled:")
+LOADING_LABEL = re.compile(r"^(?:loading\b|opening\b|initializing\b|preparing\b|please wait\b|正在(?:加载|初始化|读取)|请稍候).*(?:\.\.\.|…)$", re.I)
+EMPTY_LABEL = re.compile(r"^(?:no [\w -]+ yet|nothing here yet|暂无.+)$", re.I)
+
+
+def screen_state(labels):
+    if blocker := Device.startup_blocker(labels):
+        return blocker, []
+    loading = list(dict.fromkeys(label for label in labels if LOADING_LABEL.fullmatch(label.strip())))
+    if loading:
+        return "loading", loading[:4]
+    empty = list(dict.fromkeys(label for label in labels if EMPTY_LABEL.fullmatch(label.strip())))
+    return ("empty", empty[:4]) if empty else ("page", [])
+
+
+def label_text(value):
+    value = unicodedata.normalize("NFKC", value).translate(str.maketrans({"’": "'", "‘": "'", "\u200b": "", "\u00ad": ""}))
+    return " ".join(value.casefold().split())
+
+
+def page_marker_pattern(marker):
+    text = re.escape(label_text(marker))
+    if marker.startswith(EXACT_MARKERS):
+        return re.compile(rf"^{text}$")
+    return re.compile(rf"(?<![A-Za-z0-9]){text}(?![A-Za-z0-9])")
 
 
 def devices():
@@ -29,18 +56,80 @@ def devices():
 
 
 class PageWaitError(ValueError):
-    def __init__(self, labels, matched=(), *, screenshot=False, blocked_by=(), screen_labels=()):
+    def __init__(self, labels, matched=(), *, screenshot=False, blocked_by=(), screen_labels=(),
+                 candidate_count=0, candidates=(), missing_anchor=None):
         self.labels = tuple(labels)
         self.matched = tuple(matched)
         self.missing = tuple(label for label in self.labels if label not in self.matched)
         self.blocked_by = tuple(blocked_by)
         self.screen_labels = tuple(screen_labels)
-        description = "、".join(self.missing)
+        self.candidate_count = candidate_count
+        self.candidates = tuple(candidates)
+        description = "、".join(self.missing or self.labels)
+        if missing_anchor:
+            super().__init__(f"等待页面控件超时：{description}（未在同一实例验证锚点「{missing_anchor}」）")
+            return
+        if candidate_count > 1:
+            super().__init__(f"等待页面控件超时：{'、'.join(self.labels)}（已识别 {candidate_count} 处匹配控件，无法唯一定位）")
+            return
         if self.blocked_by:
             super().__init__("等待截图页面超时，仍显示：" + "、".join(self.blocked_by))
             return
         action = "等待截图页面超时，未同时看到" if screenshot else "等待页面控件超时"
         super().__init__(f"{action}：{description}")
+
+
+class CapturePresentationError(PageWaitError):
+    def __init__(self, reason, *, blocked_by=(), screen_labels=()):
+        super().__init__((), screenshot=True, blocked_by=blocked_by, screen_labels=screen_labels)
+        self.reason = reason
+        self.args = (f"截图选题校验未通过 · {reason}",)
+
+
+class DemoNotReady(PageWaitError):
+    def __init__(self, target, failure):
+        super().__init__(failure.labels, failure.matched, blocked_by=failure.blocked_by,
+                         screen_labels=failure.screen_labels)
+        self.args = (f"「{target.title}」演示内容未就绪 · {'、'.join(self.missing)}",)
+
+
+class ForegroundLost(ValueError):
+    def __init__(self, expected, observed):
+        self.observed = observed
+        super().__init__(f"目标应用未取得前台 · {expected} · 当前 {observed or '无焦点窗口'}")
+
+
+PERMISSION_CONTROLLERS = {"com.android.permissioncontroller", "com.google.android.permissioncontroller"}
+
+
+class PermissionBlocked(ValueError):
+    def __init__(self):
+        super().__init__("Android 权限窗口待处理 · 请检查本次采集设备上的授权提示")
+
+
+class AppRuntimeError(ValueError):
+    def __init__(self, summary):
+        super().__init__(f"应用运行异常 · {summary}")
+
+
+def flutter_runtime_failure(text):
+    """Extract the exception type and Dart stack locations from app-scoped logcat."""
+    lines = text.splitlines()
+    for index in range(len(lines) - 1, -1, -1):
+        match = re.search(r"(?:E\s+flutter|E/Flutter|E/flutter)\b[^:]*:\s*"
+                          r"\[ERROR:flutter/runtime/dart_vm_initializer\.cc\(\d+\)\] "
+                          r"Unhandled Exception:\s*([A-Za-z]\w*)", lines[index])
+        if not match:
+            continue
+        field = re.search(r"Field '([A-Za-z_]\w*)' has not been initialized", lines[index])
+        summary = match[1] + (f" · 字段 {field[1]} 未初始化" if field else "")
+        frames = []
+        for line in lines[index + 1:index + 36]:
+            frame = re.search(r"\((package:[A-Za-z0-9_]+/[A-Za-z0-9_/.-]+\.dart:\d+(?::\d+)?)\)", line)
+            if frame and frame[1] not in frames:
+                frames.append(frame[1])
+        return {"summary": summary, "frames": frames[:8]}
+    return None
 
 
 class Device:
@@ -56,30 +145,186 @@ class Device:
         self.probe = meta.get("probe") == 1
         self.probe_dir = None
         self.gallery = {}
+        self.apk_sha = meta.get("sha256")
+        self.software_rendering = False
+        self.source_lines = {}
+        self.capture_emulator_permissions = False
+        self.report_permission = None
+        self.permission_attempts = 0
+
+    def run_as(self):
+        return ("run-as", self.package)
 
     def adb(self, *args, timeout=30):
-        return run([*self.cmd, *args], timeout=timeout)
+        try:
+            return run([*self.cmd, *args], timeout=timeout)
+        except ValueError as exc:
+            if not re.fullmatch(r"adb(?:\.exe)? 退出码 255", str(exc), re.I):
+                raise
+            serial = self.cmd[-1]
+            try:
+                result = run([self.cmd[0], "devices", "-l"], timeout=5).decode(errors="replace")
+            except (OSError, ValueError):
+                raise exc from None
+            state = next((parts[1] for line in result.splitlines() if len(parts := line.split()) >= 2
+                          and parts[0] == serial), "missing")
+            if state == "offline" or state == "missing":
+                detail = "device offline" if state == "offline" else f"device '{serial}' not found"
+                raise ValueError(f"ADB 退出码 255，已复查设备 · {detail}") from exc
+            raise
+
+    def runtime_failure(self):
+        if not self.probe:
+            return None
+        pids = self.adb("shell", "pidof", self.package, timeout=5).decode().split()
+        if len(pids) != 1 or not pids[0].isdigit():
+            return None
+        log = self.adb("logcat", "-d", "-t", "5000", "--pid=" + pids[0],
+                       "-v", "brief", "flutter:E", "*:S", timeout=8).decode(errors="replace")
+        return flutter_runtime_failure(log)
+
+    def window_focus(self):
+        state = self.adb("shell", "dumpsys", "window", "displays").decode(errors="replace")
+        focus = re.search(r"mCurrentFocus=Window\{[^\r\n}]*?\bu\d+\s+([\w.]+)(?:/|[ }])", state)
+        if not focus:
+            state = self.adb("shell", "dumpsys", "window").decode(errors="replace")
+            focus = re.search(r"mCurrentFocus=Window\{[^\r\n}]*?\bu\d+\s+([\w.]+)(?:/|[ }])", state)
+        focused_app = re.search(r"mFocusedApp=ActivityRecord\{[^\r\n}]*?\s([\w.]+)/", state)
+        return (focus[1] if focus else "", focused_app[1] if focused_app else "")
 
     def foreground_package(self):
-        state = self.adb("shell", "dumpsys", "window").decode(errors="replace")
-        focus = re.search(r"mCurrentFocus=[^\r\n]*?\s([\w.]+)/", state)
-        return focus[1] if focus else ""
+        return self.window_focus()[0]
 
     def foreground(self):
-        if self.foreground_package() != self.package:
-            raise ValueError("当前前台窗口不属于目标应用，请在设备上打开目标页面")
+        observed, app = self.window_focus()
+        if observed == self.package:
+            return
+        if observed in PERMISSION_CONTROLLERS:
+            self.resolve_permission(observed)
+            self.wait_for_foreground()
+            return
+        if observed == "android" and app == self.package and self.dismiss_page_size_notice():
+            self.wait_for_foreground()
+            return
+        raise ForegroundLost(self.package, observed)
 
-    def launch(self, apk, media=None):
+    def permission_request_owner(self, controller):
+        active = self.adb("shell", "dumpsys", "activity", "activities", timeout=8).decode(errors="replace")
+        headers = list(re.finditer(r"(?m)^\s*\* Hist\s+#\d+:\s+ActivityRecord\{([^}\r\n]+)\}", active))
+        resumed = re.search(r"(?m)^\s*(?:topResumedActivity=|mResumedActivity:\s*|ResumedActivity:\s*)"
+                            r"ActivityRecord\{([^}\r\n]+)\}", active)
+        if not resumed or not re.search(rf"\b{re.escape(controller)}/\S*\.GrantPermissionsActivity\b", resumed[1]):
+            return None
+        for index, match in enumerate(headers):
+            if match[1] != resumed[1]:
+                continue
+            end = headers[index + 1].start() if index + 1 < len(headers) else len(active)
+            owner = re.search(r"\blaunchedFromPackage=([\w.]+)", active[match.end():end])
+            return owner[1] if owner else None
+        return None
+
+    def resolve_permission(self, controller):
+        if (not self.capture_emulator_permissions or self.permission_attempts >= 2
+                or self.permission_request_owner(controller) != self.package):
+            raise PermissionBlocked()
+        nodes = list(self.native_nodes(timeout=6, package=controller))
+        message = [label_text(text) for labels, resource, _ in nodes
+                   if resource.endswith(":id/permission_message") for text in labels if text]
+        points = {point for _, resource, point in nodes if resource.endswith(":id/permission_allow_one_time_button")}
+        if (len(points) != 1 or len(message) != 1
+                or not re.search(r"\brecord audio\b|录制音频|录音|麦克风", message[0])
+                or self.foreground_package() != controller
+                or self.permission_request_owner(controller) != self.package):
+            raise PermissionBlocked()
+        self.adb("shell", "input", "tap", *points.pop())
+        self.permission_attempts += 1
+        if self.report_permission:
+            self.report_permission("已在截图模拟器选择麦克风「仅限这一次」，继续核验目标页")
+        time.sleep(.35)
+
+    def dismiss_page_size_notice(self):
+        nodes = list(self.native_nodes(timeout=5, package="android"))
+        title = any(resource == "android:id/alertTitle" and any(
+                        label in {"Android App Compatibility", "Android 应用兼容性"} for label in labels)
+                    for labels, resource, _ in nodes)
+        message = any(resource == "android:id/message" and any(re.search(r"16\s*(?:KB|千字节)", label, re.I) for label in labels)
+                      for labels, resource, _ in nodes)
+        if not (title and message):
+            return False
+        for labels, resource, point in nodes:
+            if resource == "android:id/button2" and any(label in {"OK", "确定"} for label in labels):
+                self.adb("shell", "input", "tap", *point)
+                return True
+        return False
+
+    def wait_for_foreground(self):
+        deadline = time.monotonic() + 12
+        dismissed = False
+        while True:
+            observed, app = self.window_focus()
+            if observed == self.package:
+                return
+            if observed in PERMISSION_CONTROLLERS:
+                self.resolve_permission(observed)
+            if not dismissed and observed == "android" and app == self.package:
+                dismissed = self.dismiss_page_size_notice()
+            if time.monotonic() >= deadline:
+                raise ForegroundLost(self.package, observed)
+            time.sleep(.35)
+
+    def ensure_installed(self, apk, *, force_install=False):
+        reused = not force_install and self.installed_apk_matches(apk)
+        if not reused:
+            self.adb("install", "-r", str(apk), timeout=180)
+        return reused
+
+    def _install_clean(self, apk, avd_name):
+        from .avd import single_instance
+        from .build import identify
+
+        serial = self.cmd[-1]
+        if not re.fullmatch(r"emulator-\d+", serial) or single_instance(avd_name) != serial:
+            raise ValueError("干净安装只允许在已确认的专用截图模拟器上执行")
+        if self.adb("shell", "am", "get-current-user", timeout=8).strip() != b"0":
+            raise ValueError("干净安装需要截图模拟器处于 Owner 用户")
+        if not re.fullmatch(r"[A-Za-z]\w*(?:\.[A-Za-z]\w*)+", self.package, re.ASCII):
+            raise ValueError("无法核对本批 APK 的应用包名")
+        if sha(apk) != self.apk_sha:
+            raise ValueError("本批 APK 哈希校验失败，停止干净安装")
+        if identify(apk)["package"] != self.package:
+            raise ValueError("APK 实际包名与本批构建记录不一致，停止干净安装")
+        package = f"package:{self.package}".encode()
+        systems = self.adb("shell", "pm", "list", "packages", "-s", "-u", "--user", "0", self.package, timeout=10)
+        if package in systems.splitlines():
+            raise ValueError("目标包属于 Android 系统应用，无法执行干净安装")
+        installed = self.adb("shell", "pm", "list", "packages", "--user", "0", self.package, timeout=10)
+        if package in installed.splitlines():
+            answer = self.adb("shell", "pm", "uninstall", "--user", "0", self.package, timeout=60)
+            installed = self.adb("shell", "pm", "list", "packages", "--user", "0", self.package, timeout=10)
+            if answer.strip() != b"Success" or package in installed.splitlines():
+                raise ValueError("目标应用卸载未通过设备回读")
+        self.adb("install", "--user", "0", str(apk), timeout=180)
+        if not self.installed_apk_matches(apk):
+            raise ValueError("干净安装后的 APK 哈希与本批构建产物不一致")
+        self.adb("shell", "input", "keyevent", "KEYCODE_WAKEUP", timeout=6)
+        self.adb("shell", "wm", "dismiss-keyguard", timeout=8)
+
+    def launch(self, apk, media=None, *, force_install=False, clean_install=""):
         from .gallery import PICKERS
+        self.permission_attempts = 0
         for _ in range(2):
             if self.foreground_package() not in PICKERS:
                 break
             self.adb("shell", "input", "keyevent", "4")
             time.sleep(.4)
-        self.adb("install", "-r", str(apk), timeout=180)
-        self.adb("shell","am","force-stop",self.package)
+        if clean_install:
+            self._install_clean(apk, clean_install)
+            reused = False
+        else:
+            reused = self.ensure_installed(apk, force_install=force_install)
+        self.adb("shell", "am", "force-stop", self.package)
         if media:
-            private = ("run-as",self.package)
+            private = self.run_as()
             self.adb("shell",*private,"mkdir","-p","files/appcapture_demo")
             for path in media:
                 token = uuid.uuid4().hex
@@ -88,51 +333,91 @@ class Device:
                 try:
                     self.adb("push",str(path),remote,timeout=180)
                     # The pipe stays on Android. Windows text-mode stdin truncates binary audio.
-                    self.adb("shell",f"cat {remote} | run-as {self.package} tee {staging} > /dev/null",timeout=180)
+                    self.adb("shell", f"cat {remote} | {shlex.join(private)} tee {staging} > /dev/null", timeout=180)
                     checksum = self.adb("shell",*private,"sha256sum",staging).decode().split()[0]
                     if checksum != sha(path):
                         raise ValueError(f"设备上的演示文件校验失败：{path.name}")
                     self.adb("shell",*private,"mv",staging,"files/appcapture_demo/"+path.name)
                 finally:
                     self.adb("shell","rm","-f",remote)
-        self.adb("shell", "am", "start", "-W", "-n", f"{self.package}/{self.activity}", timeout=80)
+        render_args = (["--ez", "enable-impeller", "false", "--ez", "enable-software-rendering", "true"]
+                       if self.software_rendering else [])
+        try:
+            self.adb("shell", "am", "start", "-W", "-n", f"{self.package}/{self.activity}",
+                     *render_args, timeout=80)
+        except ValueError as exc:
+            if str(exc).startswith("Starting: Intent") and not self.installed_base():
+                raise ValueError("设备连接中断，未能确认应用冷启动") from exc
+            raise
+        self.wait_for_foreground()
+        if clean_install:
+            return "已在 Owner 用户干净安装并核验本批 APK"
+        if force_install:
+            return "已按任务要求重新安装本批 APK（保留应用数据）"
+        return "设备 APK 哈希一致，复用安装" if reused else "已安装本批 APK（覆盖安装保留应用数据）"
+
+    def installed_base(self):
+        paths = self.adb("shell", "pm", "path", self.package, timeout=10).decode(errors="replace").splitlines()
+        if len(paths) != 1 or not paths[0].startswith("package:"):
+            return ""
+        path = paths[0].removeprefix("package:")
+        return path if re.fullmatch(r"/data/app/[A-Za-z0-9_./=~+-]+/base\.apk", path) else ""
+
+    def installed_apk_matches(self, apk):
+        try:
+            path = self.installed_base()
+            if not path:
+                return False
+            digest = self.adb("shell", "sha256sum", path, timeout=10).decode().split()
+        except ValueError:
+            return False
+        return bool(digest and digest[0] == (self.apk_sha or sha(apk)))
 
     def flutter_labels(self):
-        prefix = ("shell","run-as",self.package)
-        paths = [self.probe_dir] if self.probe_dir else ["code_cache","cache"]
-        requested = []
-        for directory in paths:
-            try:
-                self.adb(*prefix, "touch", directory + "/acs_view.req", timeout=2)
-            except ValueError as exc:
-                unavailable = ("no such file", "permission denied", "not debuggable")
-                if isinstance(exc.__cause__, subprocess.TimeoutExpired) or any(item in str(exc).lower() for item in unavailable):
-                    continue
-                raise
-            requested.append(directory)
-        end = time.monotonic() + 1.5
-        while requested and time.monotonic() < end:
-            time.sleep(.15)
-            for directory in requested:
-                try:
-                    self.adb(*prefix, "test", "!", "-f", directory + "/acs_view.req", timeout=1)
-                except ValueError:
-                    continue
-                try:
-                    data = self.adb("exec-out", "run-as", self.package, "cat", directory + "/acs_view.json", timeout=2)
-                    rows = json.loads(data)
-                except ValueError:
-                    continue
-                if isinstance(rows, list):
-                    self.probe_dir = directory
-                    for row in rows:
-                        if isinstance(row, dict) and row.get("render_error") is True:
-                            message = " ".join(str(row.get("label") or "ErrorWidget").split())[:350]
-                            raise ValueError(f"页面包含 Flutter 渲染错误：{message}")
-                    return [row for row in rows if isinstance(row, dict) and isinstance(row.get("label"), str)
-                            and isinstance(row.get("x"), int) and isinstance(row.get("y"), int)
-                            and row["x"] >= 0 and row["y"] >= 0]
-        return []
+        paths = self.probe_dir or "code_cache cache"
+        request = f"""
+            requested=
+            for dir in {paths}; do
+                touch "$dir/acs_view.req" 2>/dev/null && requested="$requested $dir"
+            done
+            i=0
+            while [ "$i" -lt 30 ]; do
+                for dir in $requested; do
+                    if [ ! -f "$dir/acs_view.req" ] && [ -s "$dir/acs_view.json" ]; then
+                        printf '%s\\n' "$dir"
+                        cat "$dir/acs_view.json"
+                        exit
+                    fi
+                done
+                i=$((i+1))
+                sleep 0.05
+            done
+        """
+        command = f"{shlex.join(self.run_as())} sh -c {shlex.quote(request)}"
+        try:
+            data = self.adb("shell", command, timeout=4)
+        except ValueError as exc:
+            unavailable = ("no such file", "permission denied", "not debuggable")
+            if isinstance(exc.__cause__, subprocess.TimeoutExpired) or any(item in str(exc).lower() for item in unavailable):
+                return []
+            raise
+        directory, _, payload = data.partition(b"\n")
+        if directory.strip() not in (b"cache", b"code_cache"):
+            return []
+        try:
+            rows = json.loads(payload)
+        except ValueError:
+            return []
+        if not isinstance(rows, list):
+            return []
+        self.probe_dir = directory.strip().decode("ascii")
+        for row in rows:
+            if isinstance(row, dict) and row.get("render_error") is True:
+                message = " ".join(str(row.get("label") or "ErrorWidget").split())[:350]
+                raise ValueError(f"页面包含 Flutter 渲染错误：{message}")
+        return [row for row in rows if isinstance(row, dict) and isinstance(row.get("label"), str)
+                and isinstance(row.get("x"), int) and isinstance(row.get("y"), int)
+                and row["x"] >= 0 and row["y"] >= 0]
 
     def seed_observations(self, proof):
         """Return only source-known labels and key presence, never stored user values."""
@@ -149,7 +434,7 @@ class Device:
             pass
         keys={}
         try:
-            xml=self.adb("exec-out","run-as",self.package,"cat","shared_prefs/FlutterSharedPreferences.xml")
+            xml=self.adb("exec-out",*self.run_as(),"cat","shared_prefs/FlutterSharedPreferences.xml")
             for element in ET.fromstring(xml):
                 name=element.get("name","").removeprefix("flutter.")
                 if name in proof["preference_keys"]:
@@ -159,7 +444,7 @@ class Device:
             pass
         return {"visible_labels":sorted(visible)[:40],"stored_keys":keys}
 
-    def native_nodes(self, timeout=12):
+    def native_nodes(self, timeout=12, *, package=None):
         try:
             data = self.adb("exec-out", "uiautomator", "dump", "/dev/tty", timeout=timeout)
         except ValueError as exc:
@@ -175,7 +460,7 @@ class Device:
         except ET.ParseError:
             return
         for node in tree.iter("node"):
-            if node.get("package") != self.package or node.get("visible-to-user") == "false":
+            if node.get("package") != (package or self.package) or node.get("visible-to-user") == "false":
                 continue
             bounds = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds", ""))
             if bounds:
@@ -184,97 +469,346 @@ class Device:
                     labels = tuple(node.get(field, "") for field in ("text", "content-desc", "hint"))
                     yield labels, node.get("resource-id", ""), ((x+right)//2, (y+bottom)//2)
 
-    def node(self, label, optional=False, *, editable=False):
+    def node(self, label, optional=False, *, editable=False, match_index=None, within=None, anchor=None, require_anchor=False,
+             keyboard_guard=None):
         if label == "+" and self.probe:
             label = "icon:add"
         end = time.monotonic() + (4 if optional else 22)
         visible = ()
+        candidate_count = 0
+        candidates = []
+        query = label_text(label)
         while time.monotonic() < end:
             matches = self.flutter_labels() if self.probe else []
             typed = self.probe and any("editable" in entry for entry in matches)
+            selected_count = 0
+            point = None
             if matches:
                 visible = tuple(entry["label"] for entry in matches)
-                for exact in (True,False):
-                    points = set()
-                    for entry in matches:
-                        text = entry["label"].casefold()
-                        if editable and typed and not entry.get("editable"):
-                            continue
-                        if (exact and text == label.casefold()) or (not exact and not label.startswith("icon:") and label.casefold() in text):
-                            points.add((entry["x"], entry["y"]))
-                    if len(points) == 1:
-                        return next(iter(points))
-                    if exact and points:
-                        break
-            if not label.startswith("icon:") and not (editable and typed):
-                for labels, resource_id, point in self.native_nodes(timeout=max(1, end - time.monotonic())):
-                    if any(label.casefold() in field.casefold() for field in (*labels, resource_id)):
-                        return point
+                scoped = [entry for entry in matches if (not (editable and typed) or entry.get("editable"))
+                          and (not within or within in entry.get("owners", ()))]
+                entries = [(label_text(entry["label"]), (entry["x"], entry["y"])) for entry in scoped]
+                point, selected_count = self.match_point(entries, query, match_index)
+                if anchor and (require_anchor or not point and match_index is None and selected_count > 1):
+                    point = self._anchored_point(scoped, query, label_text(anchor), None if require_anchor else within)
+                if not point and (selected_count > 1 or require_anchor):
+                    options = {}
+                    for entry in scoped:
+                        if label_text(entry["label"]) == query:
+                            xy = (entry["x"], entry["y"])
+                            owners = entry.get("owners", [])
+                            instances = entry.get("instances", {})
+                            owner = next(iter(owners), None)
+                            instance = instances.get(owner)
+                            related = [row["label"][:180] for row in scoped if instance is not None
+                                       and row.get("instances", {}).get(owner) == instance
+                                       and not row.get("fieldValue") and not row["label"].startswith("source:")]
+                            options[xy] = {"point": list(xy), "owners": owners[:36],
+                                           "instance_labels": list(dict.fromkeys(related))[:8]}
+                    candidates = list(options.values())[:8]
+            if not point and not within and not selected_count and not label.startswith(("icon:", "source:", "key:")) and not (editable and typed):
+                nodes = list(self.native_nodes(timeout=min(8, max(1, end - time.monotonic()))))
+                if nodes:
+                    visible = tuple(dict.fromkeys([*visible, *(text for labels, _, _ in nodes for text in labels if text)]))
+                entries = [(label_text(text), point) for labels, resource_id, point in nodes
+                           for text in (*labels, resource_id, "semantics:" + resource_id.rsplit("/", 1)[-1] if resource_id else "") if text]
+                point, selected_count = self.match_point(entries, query, match_index)
+            if keyboard_guard and (not point or selected_count > 1 or any(row.get("inputFocus") for row in matches)):
+                before, keyboard_guard = keyboard_guard, None
+                if self.hide_keyboard():
+                    self.wait_page(before, timeout=8)
+                    end = max(end, time.monotonic() + 4)
+                    continue
+            if point is not None:
+                return point
+            candidate_count = max(candidate_count, selected_count)
             time.sleep(.35)
         if not optional:
-            raise PageWaitError((label,), screen_labels=visible)
+            raise PageWaitError((label,), (label,) if candidate_count else (),
+                                screen_labels=visible, candidate_count=candidate_count, candidates=candidates,
+                                missing_anchor=anchor if require_anchor and candidate_count else None)
 
-    def wait_page(self, labels, *, excludes=()):
+    @staticmethod
+    def _anchored_point(rows, query, anchor, within):
+        anchors = [row.get("instances", {}) for row in rows
+                   if label_text(row["label"]) == anchor and not row.get("fieldValue")]
+        candidates = [row for row in rows if label_text(row["label"]) == query]
+        for owner in (None, within):
+            points = set()
+            for row in candidates:
+                instance_type = owner or next(iter(row.get("owners", ())), None)
+                instance = row.get("instances", {}).get(instance_type)
+                if instance is not None and any(item.get(instance_type) == instance for item in anchors):
+                    points.add((row["x"], row["y"]))
+            if len(points) == 1:
+                return next(iter(points))
+            if points or not within:
+                break
+        return None
+
+    @staticmethod
+    def match_point(entries, query, match_index):
+        points = {point for text, point in entries if text == query}
+        if not points and match_index is None and not query.startswith(EXACT_MARKERS):
+            points = {point for text, point in entries if query in text}
+        if match_index is not None and len(points) >= match_index:
+            return sorted(points, key=lambda point: (point[1], point[0]))[match_index - 1], len(points)
+        if match_index is None and len(points) == 1:
+            return next(iter(points)), 1
+        return None, len(points)
+
+    def wait_page(self, labels, *, excludes=(), for_capture=False, timeout=22, startup=False, handle_startup=True):
         labels = tuple(labels)
         if not labels:
             return
-        end = time.monotonic() + 22
+        end = time.monotonic() + timeout
         # Match independent words so “All” cannot match “Install”.
-        patterns = [re.compile(rf"^{re.escape(label)}$" if label.startswith("icon:") else
-                               rf"(?<![A-Za-z0-9]){re.escape(label)}(?![A-Za-z0-9])", re.I)
-                    for label in labels]
+        patterns = [page_marker_pattern(label) for label in labels]
+        scopes = [label[7:] for label in labels if label.startswith("widget:")]
         rejected = ()
         best = ()
         visible = ()
+        last_visible = ()
+        stable_since = None
+        handled_blocker = False
+        next_focus_check = 0.0
         while time.monotonic() < end:
-            for snapshot in self.page_snapshots(end):
+            observations = None
+            if getattr(self, "capture_emulator_permissions", False) and time.monotonic() >= next_focus_check:
+                foreground = self.foreground_package()
+                if foreground in PERMISSION_CONTROLLERS:
+                    self.foreground()
+                    end += 8
+                next_focus_check = time.monotonic() + 1
+            if startup and self.probe:
+                observations = self.flutter_labels()
+                startup_labels = [row["label"] for row in observations]
+                if self.startup_blocker(startup_labels):
+                    visible = tuple(startup_labels)
+                    stable_since = None
+                    if handle_startup and not handled_blocker:
+                        handled_blocker = True
+                        self.advance_capture_welcome(timeout=min(8, max(1, end - time.monotonic())))
+                    else:
+                        time.sleep(.35)
+                    continue
+            if scopes:
+                rows = (observations if observations is not None else self.flutter_labels()) if self.probe else []
+                scoped = [row["label"] for row in rows if all(scope in row.get("owners", ()) for scope in scopes)]
+                snapshots = [[*scoped, *("widget:" + s for s in scopes)]] if scoped else []
+                if for_capture and rows:
+                    self.check_feedback([row["label"] for row in rows])
+                if rows and not best:
+                    visible = tuple(row["label"] for row in rows)
+            else:
+                snapshots = self.page_snapshots(end, observations=observations) if observations is not None else self.page_snapshots(end)
+            has_match = False
+            for snapshot in snapshots:
                 if snapshot:
+                    last_visible = snapshot
+                if snapshot and not best:
                     visible = snapshot
+                texts = [label_text(text) for text in snapshot]
                 matched = tuple(label for label, pattern in zip(labels, patterns)
-                                if any(pattern.search(text) for text in snapshot))
+                                if any(pattern.search(text) for text in texts))
                 if matched == labels:
-                    rejected = tuple(label for label in excludes
-                                     if any(label.casefold() in text.casefold() for text in snapshot))
+                    whole_screen = [row["label"] for row in rows] if scopes else snapshot
+                    whole = [label_text(text) for text in whole_screen]
+                    rejected = tuple(label for label in excludes if any(label_text(label) in text for text in whole))
+                    state, blockers = screen_state(snapshot)
+                    if (startup or for_capture) and state == "loading":
+                        rejected = tuple(dict.fromkeys([*rejected, *blockers]))
                     if not rejected:
-                        return
+                        if for_capture:
+                            self.check_feedback(snapshot)
+                        if not startup or (stable_since is not None and time.monotonic() - stable_since >= .8):
+                            return
+                        has_match = True
                 if len(matched) > len(best):
                     best = matched
+                    visible = snapshot
+            if has_match:
+                stable_since = stable_since if stable_since is not None else time.monotonic()
+            else:
+                stable_since = None
             time.sleep(.35)
         if rejected:
-            raise PageWaitError(labels, labels, screenshot=True, blocked_by=rejected, screen_labels=visible)
-        raise PageWaitError(labels, best, screenshot=True, screen_labels=visible)
+            raise PageWaitError(labels, labels, screenshot=True, blocked_by=rejected, screen_labels=last_visible or visible)
+        raise PageWaitError(labels, best, screenshot=True, screen_labels=last_visible or visible)
 
-    def page_snapshots(self, end):
+    def page_snapshots(self, end, *, observations=None):
         if self.probe:
-            yield [row["label"] for row in self.flutter_labels()]
+            yield [row["label"] for row in (self.flutter_labels() if observations is None else observations)]
         if time.monotonic() < end:
             timeout = min(8, max(1, end - time.monotonic()))
-            yield [text for texts, _, _ in self.native_nodes(timeout=timeout) for text in texts]
+            yield [text for texts, resource, _ in self.native_nodes(timeout=timeout)
+                   for text in (*texts, "semantics:" + resource.rsplit("/", 1)[-1] if resource else "") if text]
+
+    def wait_startup_stage(self, stages, timeout=22):
+        """Match a declared startup screen or the business entrance."""
+        deadline = time.monotonic() + timeout
+        visible = ()
+        entry_since = None
+        prepared = [
+            ({marker[7:] for marker in markers if marker.startswith("widget:")},
+             [page_marker_pattern(marker) for marker in markers if not marker.startswith("widget:")])
+            for markers in stages
+        ]
+        while time.monotonic() < deadline:
+            entry_seen = False
+            rows = self.flutter_labels() if self.probe else []
+            snapshots = [rows] if rows else [
+                [{"label": text} for text in labels] for labels in self.page_snapshots(deadline)
+            ]
+            for snapshot in snapshots:
+                if snapshot:
+                    visible = tuple(row["label"] for row in snapshot)
+                for index, (scopes, patterns) in enumerate(prepared):
+                    labels = {label_text(row["label"]) for row in snapshot
+                              if scopes.issubset(row.get("owners", ()))}
+                    if labels and all(any(pattern.search(label) for label in labels) for pattern in patterns):
+                        if index < len(stages) - 1:
+                            return index
+                        if not self.startup_blocker(visible):
+                            entry_seen = True
+                            if entry_since is not None and time.monotonic() - entry_since >= 1.0:
+                                return index
+            entry_since = (entry_since or time.monotonic()) if entry_seen else None
+            time.sleep(.35)
+        raise PageWaitError(stages[-1], screenshot=True, screen_labels=visible)
 
     def first_launch_terms(self):
         for snapshot in self.page_snapshots(time.monotonic() + 8):
             labels = [" ".join(label.casefold().split()) for label in snapshot if label]
+            if self.continue_terms(labels):
+                return True
             if ({"terms & privacy", "agree"}.issubset(labels)
                     or {"user agreement", "agree"}.issubset(labels)
                     or {"data & ai transparency", "i understand & agree"}.issubset(labels)):
                 return True
             if any(label.startswith("welcome to ") for label in labels) and "agree and continue" in labels:
                 return True
+            if ("agree" in labels and any(label.startswith("i have read and agree to the terms") and
+                                          "privacy policy" in label for label in labels)):
+                return True
             if (any("privacy policy" in label and "terms of use" in label and "i have read and agree" in label
                     for label in labels) and any(label == "agree & continue" for label in labels)):
                 return True
         return False
 
+    @staticmethod
+    def continue_terms(labels):
+        return Device.welcome_button(labels) is not None
+
+    @staticmethod
+    def welcome_button(labels):
+        rows = {label_text(v) for v in labels}
+        if "continue" in rows and any("by tapping continue, you agree" in s and "privacy policy" in s
+                                      and "terms of service" in s for s in rows):
+            return "Continue"
+        if "agree" in rows and ({"terms", "privacy", "welcome", "i agree"}.issubset(rows) or
+            ({"terms of service", "privacy policy"}.issubset(rows) and
+             any("you agree to our terms of service and privacy policy" in s for s in rows))):
+            return "Agree"
+        if "agree and continue" in rows and any(row.startswith("welcome to ") for row in rows) and (
+                {"terms of service", "privacy policy"}.issubset(rows) and
+                any("i have read and agree" in row for row in rows)):
+            return "Agree and continue"
+        if {"agree", "terms", "privacy"}.issubset(rows) and (
+                any(row.startswith("welcome to ") for row in rows) and
+                any(row.startswith("i have read and agree") for row in rows)):
+            return "Agree"
+        if {"agree to continue", "terms of service", "privacy policy", "agree and continue"}.issubset(rows) and (
+                any(row.startswith("i have read and agree") for row in rows)):
+            return "Agree and continue"
+        return None
+
+    @staticmethod
+    def startup_blocker(labels):
+        rows = {label_text(label) for label in labels}
+        if Device.welcome_button(rows) or ({"privacy policy", "agree and continue"}.issubset(rows)
+                                            and "agree to continue" in rows):
+            return "consent"
+        if ({"terms of service", "privacy policy", "agree and continue"}.issubset(rows)
+                and any(row.startswith("i have read and agree") for row in rows)):
+            return "consent"
+        if any(row.startswith("checkbox:") for row in rows) and any(
+            row.startswith("by tapping ") and "terms of service" in row and "privacy policy" in row for row in rows
+        ):
+            return "consent"
+        if "continue" in rows and any(
+                row.startswith("source:") and re.search(r"(?:consent_flow|onboarding|intro_flow)[^/]*\.dart:", row)
+                for row in rows):
+            return "intro"
+        return None
+
+    def advance_capture_welcome(self, timeout=8):
+        # Only the probe in our debug build can authorize this exact welcome screen.
+        if not self.probe:
+            return False
+        deadline = time.monotonic() + timeout
+        checked = submitted = False
+        intro_seen = set()
+        while time.monotonic() < deadline:
+            rows = self.flutter_labels()
+            if rows:
+                labels = [row["label"] for row in rows]
+                button = self.welcome_button(labels)
+                intro = not button and self.startup_blocker(labels) == "intro"
+                if intro:
+                    button = "Continue"
+                if not button:
+                    if submitted or intro_seen:
+                        return True
+                    return False
+                boxes = [row for row in rows if row["label"] in ("checkbox:unchecked", "checkbox:checked")]
+                if len(boxes) > 1:
+                    return False
+                needs_check = bool(boxes and boxes[0]["label"] == "checkbox:unchecked")
+                if submitted or (needs_check and checked):
+                    time.sleep(.3)
+                    continue
+                label = "checkbox:unchecked" if needs_check else button
+                points = {(row["x"], row["y"]) for row in rows if label_text(row["label"]) == label_text(label)}
+                if len(points) != 1:
+                    return False
+                if intro:
+                    screen = tuple(sorted(label_text(v) for v in labels if not v.startswith("source:")))
+                    if screen in intro_seen:
+                        time.sleep(.3)
+                        continue
+                    if len(intro_seen) >= 4:
+                        return False
+                    intro_seen.add(screen)
+                self.foreground()
+                self.adb("shell", "input", "tap", *map(str, points.pop()))
+                if needs_check:
+                    checked = True
+                elif not intro:
+                    submitted = True
+            time.sleep(.3)
+        return False
+
+    @staticmethod
+    def check_feedback(snapshot):
+        labels = {label_text(text) for text in snapshot if text.strip()}
+        reports = sorted(text for text in labels if REPORT_ACTION.fullmatch(text))
+        menu_labels = labels & (FEEDBACK_FORM_FIELDS | {"skip this", "block user", "cancel", "取消", "跳过"})
+        if reports and menu_labels:
+            raise CapturePresentationError("当前页面显示举报菜单或表单 · " + "、".join(reports),
+                                           blocked_by=(*reports, *sorted(menu_labels)), screen_labels=snapshot)
+        if labels & FEEDBACK_FORM_FIELDS and any(FEEDBACK_PAGE.search(text) for text in labels):
+            raise CapturePresentationError("设备当前显示意见反馈表单", screen_labels=snapshot)
+
     def keyboard_visible(self):
-        state = self.adb("shell", "dumpsys", "input_method", timeout=8).decode(errors="replace")
+        state = self.adb("shell", "dumpsys input_method; dumpsys window displays", timeout=8).decode(errors="replace")
         if re.search(r"\bmInputShown=true\b", state):
             return True
-        windows = self.adb("shell", "dumpsys", "window", "displays", timeout=8).decode(errors="replace")
-        return bool(re.search(r"(?m)^\s*(?:mSource=)?InsetsSource[^\r\n]*\btype=ime\b[^\r\n]*\bvisible=true\b", windows, re.I))
+        return bool(re.search(r"(?m)^\s*(?:mSource=)?InsetsSource[^\r\n]*\btype=ime\b[^\r\n]*\bvisible=true\b", state, re.I))
 
     def hide_keyboard(self):
         if not self.keyboard_visible():
-            return
+            return False
         self.adb("shell", "input", "keyevent", "4")
         end = time.monotonic() + 6
         while time.monotonic() < end:
@@ -282,8 +816,92 @@ class Device:
             if not self.keyboard_visible():
                 self.foreground()
                 time.sleep(.35)
-                return
+                return True
         raise ValueError("输入法仍显示，无法采集无遮挡截图")
+
+    def _fill_field(self, selector, action, point):
+        # Opening the IME can move a bottom sheet and transfer focus after the first tap.
+        # Resolve the field again after layout, never reuse the pre-keyboard coordinates.
+        def current():
+            rows = self.flutter_labels()
+            fields = [row for row in rows if row.get("editable") and label_text(row["label"]) == label_text(selector)
+                      and (not action.within or action.within in row.get("owners", ()))]
+            if len(fields) != 1 or "inputFocus" not in fields[0]:
+                return None
+            field = fields[0]
+            xy = field["x"], field["y"]
+            values = [row["label"] for row in rows if row.get("fieldValue") and (row["x"], row["y"]) == xy]
+            return xy, field["inputFocus"], next(iter(values), "")
+
+        time.sleep(.4)
+        state = current() if self.probe else None
+        if state is None:
+            self.adb("shell", "input", "text", action.value.replace(" ", "%s"))
+            return point
+        for attempt in range(3):
+            if state[2] == action.value:
+                return point
+            # Wait for consecutive reads at the same location. Some keyboards move
+            # the field after focus changes, even between two ADB commands.
+            until = time.monotonic() + 3
+            while time.monotonic() < until:
+                previous = state
+                time.sleep(.2)
+                state = current()
+                if state is None:
+                    raise PageWaitError((action.label,), blocked_by=("输入框在键盘切换时离开当前页面",))
+                if state[:2] == previous[:2]:
+                    break
+            if not state[1]:
+                self.foreground()
+                point = state[0]
+                self.adb("shell", "input", "tap", *map(str, point))
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                time.sleep(.2)
+                state = current()
+                if state and state[1]:
+                    break
+            if not state:
+                break
+            if not state[1]:
+                continue
+            if state[2]:
+                self.adb("shell", "input", "keycombination", "113", "29")
+            self.adb("shell", "input", "text", action.value.replace(" ", "%s"))
+            time.sleep(.3)
+            state = current()
+            if not state:
+                break
+            if state[2] == action.value:
+                return point
+        # A keyboard can keep focus on its suggestion strip while the application
+        # loses its text connection. Only the injected debug probe can take this path.
+        if self.probe_dir and self._edit_visible_field(selector, action):
+            return point
+        raise PageWaitError((action.label,), blocked_by=("输入框未回读到本步演示值",))
+
+    def _edit_visible_field(self, selector, action):
+        self.foreground()
+        if self.probe_dir not in {"cache", "code_cache"}:
+            return False
+        token = uuid.uuid4().hex
+        # Use Android time: the host and phone can have different clock settings.
+        epoch = self.adb("shell", "date", "+%s").decode().strip()
+        if not epoch.isdecimal():
+            return False
+        data = json.dumps(dict(token=token, selector=selector, within=action.within, value=action.value,
+                               expires=(int(epoch)+6)*1000), ensure_ascii=True)
+        script = (f"cd {self.probe_dir} && printf %s {shlex.quote(data)} > acs_edit.tmp && "
+                  "mv acs_edit.tmp acs_edit.req && i=0; while [ \"$i\" -lt 50 ]; do "
+                  "if [ ! -f acs_edit.req ]; then cat acs_edit.json; exit; fi; "
+                  "i=$((i+1)); sleep 0.05; done")
+        raw = self.adb("shell", f"{shlex.join(self.run_as())} sh -c {shlex.quote(script)}", timeout=7)
+        try:
+            receipt = json.loads(raw)
+        except ValueError:
+            return False
+        return receipt.get("token") == token and receipt.get("applied") is True
 
     def step(self, action):
         if action.kind=="pick_image":
@@ -291,6 +909,7 @@ class Device:
             if action.label not in self.gallery:raise ValueError("设备相册缺少本次素材："+action.label)
             return select(self,self.gallery[action.label])
         self.foreground()
+        tap_point = None
         if action.kind == "hide_keyboard":
             self.hide_keyboard()
         elif action.kind == "swipe":
@@ -309,34 +928,66 @@ class Device:
         elif action.kind == "back":
             self.adb("shell", "input", "keyevent", "4")
         else:
-            point = self.node(action.label, editable=True) if action.kind == "fill" else self.node(
-                action.label, action.kind == "tap_if_present")
+            options = dict(editable=action.kind == "fill", match_index=action.match_index, within=action.within)
+            selector = action.stable_ref or action.source_ref or action.label
+            if action.source_ref and not action.stable_ref and (action.within or action.kind == "tap"):
+                options["anchor"] = action.anchor or action.label
+                if action.anchor:
+                    options["require_anchor"] = True
+            if action.kind == "tap" and action.before and action.expect:
+                options["keyboard_guard"] = action.before
+            if action.source_ref and not action.stable_ref:
+                path, line, column = action.source_ref[len("source:"):].rsplit(":", 2)
+                if path in self.source_lines:
+                    mapped = self.source_lines[path].get(int(line))
+                    if mapped is None:
+                        raise PageWaitError((action.source_ref,), screen_labels=(
+                            f"截图源码替换了目标控件所在行：{action.source_ref}",
+                        ))
+                    selector = f"source:{path}:{mapped}:{column}"
+            point = self.node(selector, bool(action.reveal) or action.kind == "tap_if_present", **options)
+            if not point and action.reveal:
+                for _ in range(3):
+                    self.step(Action(kind="swipe", label=action.reveal))
+                    point = self.node(selector, True, **options)
+                    if point:
+                        break
+                if not point and action.kind != "tap_if_present":
+                    point = self.node(selector, **options)
             if point:
+                self.foreground()
                 self.adb("shell", "input", "tap", *map(str,point))
+                tap_point = point
                 if action.kind == "fill":
-                    time.sleep(.4)
-                    self.adb("shell","input","text",action.value.replace(" ","%s"))
+                    tap_point = self._fill_field(selector, action, point)
         time.sleep(.5)
+        return tap_point
+
+    def wait_target(self, target, *, for_capture=False, timeout=22):
+        try:
+            self.wait_page((*target.ready_labels, *target.demo_ready), excludes=target.ready_excludes,
+                           for_capture=for_capture, timeout=timeout)
+        except PageWaitError as exc:
+            if (target.demo_ready and set(target.ready_labels) <= set(exc.matched)
+                    and set(target.demo_ready).intersection(exc.missing) and not exc.blocked_by):
+                raise DemoNotReady(target, exc) from exc
+            raise
 
     def photograph(self, target, folder, *, comparison_files=None):
         self.foreground()
         self.hide_keyboard()
-        if target.ready_labels:
-            if target.ready_excludes:
-                self.wait_page(target.ready_labels, excludes=target.ready_excludes)
-            else:
-                self.wait_page(target.ready_labels)
         time.sleep(.55)
-        for snapshot in self.page_snapshots(time.monotonic() + 5):
-            labels = {text.strip().casefold() for text in snapshot if text.strip()}
-            if labels & FEEDBACK_FORM_FIELDS and any(FEEDBACK_PAGE.search(text) for text in labels):
-                raise ValueError("设备当前显示意见反馈表单，请切换到截图目标")
+        if target.ready_labels or target.demo_ready:
+            self.wait_target(target, for_capture=True)
+        else:
+            for snapshot in self.page_snapshots(time.monotonic() + 5):
+                self.check_feedback(snapshot)
         if self.keyboard_visible():
-            raise ValueError("目标页重新打开了输入法，无法采集无遮挡截图")
+            raise CapturePresentationError("目标页重新打开了输入法，拍摄前需要收起键盘")
         data = self.adb("exec-out", "screencap", "-p")
         self.foreground()
         if self.keyboard_visible():
-            raise ValueError("采集时输入法重新出现，请关闭输入法后补拍")
+            raise CapturePresentationError("采集时输入法重新出现，需修订进入目标页后的操作")
         with Image.open(io.BytesIO(data)) as image:
             image.load()
             if image.format != "PNG" or min(image.size) < 320:
@@ -344,7 +995,7 @@ class Device:
             width,height = image.size
             thumb = thumbnail(image)
             if max(ImageStat.Stat(thumb).stddev) < 5:
-                raise ValueError("画面近乎纯色，请等待页面加载后补拍")
+                raise CapturePresentationError("画面近乎纯色，需核实页面加载完成或更换可验收的截图目标")
         folder.mkdir(parents=True, exist_ok=True)
         comparisons = folder.glob("*.png") if comparison_files is None else comparison_files
         for other in comparisons:
@@ -352,11 +1003,14 @@ class Device:
                 continue
             with Image.open(other) as prev:
                 if sum(ImageStat.Stat(ImageChops.difference(thumb,thumbnail(prev))).mean)/3 < 3.5:
-                    raise ValueError("与已有候选图高度相似，请切换功能页面")
+                    raise CapturePresentationError(f"与候选图 {other.stem.split('_')[0]} 高度相似")
         filename = target.id + "_" + uuid.uuid4().hex[:8] + ".png"
         (folder / filename).write_bytes(data)
-        return dict(file=filename, target=target.id, title=target.title, evidence=target.evidence,
-                    width=width,height=height,sha256=hashlib.sha256(data).hexdigest())
+        result = dict(file=filename, target=target.id, title=target.title, evidence=target.evidence, device_verified=True,
+                      width=width,height=height,sha256=hashlib.sha256(data).hexdigest())
+        if target.demo_ready:
+            result["demo_ready"] = target.demo_ready
+        return result
 
 
 def thumbnail(image):

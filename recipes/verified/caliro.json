@@ -1,0 +1,52 @@
+{
+  "commit": "5d3b21275f51656e46a8b07475f42211bbc00eaa",
+  "recipe": {
+    "summary": "查看策展人画廊与档案，再从 Vault 筛选钟表藏品并打开五维评分报告。",
+    "targets": [
+      {
+        "id": "explore-gallery",
+        "title": "AI 策展人画廊",
+        "evidence": "lib/relics/galleries/calgalleryexplorevbnhqwfarena.dart",
+        "ready": ["Caliro", "dopamine salon", "Vivienne Ashford"]
+      },
+      {
+        "id": "curator-profile",
+        "title": "古董钟策展人档案",
+        "evidence": "lib/relics/galleries/calspiritvistamhqwnfportrayal.dart",
+        "ready": ["Vivienne Ashford", "Horological Curator"],
+        "steps": [
+          {"kind": "tap", "label": "Vivienne Ashford", "expect": ["Horological Curator"]}
+        ]
+      },
+      {
+        "id": "vault-overview",
+        "title": "策展人宝库总览",
+        "evidence": "lib/vault/appraisers/calrelicgalleryvbnhqwfoverview.dart",
+        "ready": ["Items", "Avg Score", "All"],
+        "steps": [
+          {"kind": "back", "expect": ["Caliro", "dopamine salon"]},
+          {"kind": "tap", "label": "Vault", "expect": ["Items", "Avg Score"]}
+        ]
+      },
+      {
+        "id": "vault-filter-timepieces",
+        "title": "钟表藏品分类筛选",
+        "evidence": "lib/vault/appraisers/calrelicgalleryvbnhqwfoverview.dart",
+        "ready": ["Items", "Timepieces", "1952 Jaeger-LeCoultre Atmos Clock"],
+        "steps": [
+          {"kind": "tap", "label": "Timepieces", "expect": ["1952 Jaeger-LeCoultre Atmos Clock"]}
+        ]
+      },
+      {
+        "id": "relic-score",
+        "title": "藏品五维评分报告",
+        "evidence": "lib/vault/appraisers/calrelicappraisalcardvbnhqwf.dart",
+        "ready": ["Score Report", "Composite Score", "Rarity"],
+        "steps": [
+          {"kind": "tap", "label": "1952 Jaeger-LeCoultre Atmos Clock", "match_index": 1,
+           "expect": ["Score Report", "1952 Jaeger-LeCoultre Atmos Clock"]}
+        ]
+      }
+    ]
+  }
+}

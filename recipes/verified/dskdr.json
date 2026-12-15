@@ -1,0 +1,101 @@
+{
+  "commit": "e0b2abbca43c818a3dd149339536d63992028dab",
+  "recipe": {
+    "summary": "桌面日记、桌面情绪工作坊、新日记与桌面配图、日记标题与心情",
+    "targets": [
+      {
+        "id": "journal",
+        "title": "桌面日记",
+        "evidence": "lib/dskdrDskdr@journalFeed_dskdr/dskdr_journal_feed_page_dskdr.dart",
+        "ready": [
+          "Desk Scene Journal",
+          "Focused"
+        ],
+        "steps": []
+      },
+      {
+        "id": "workshop",
+        "title": "桌面情绪工作坊",
+        "evidence": "lib/dskdrDskdr@workshopBoard_dskdr/dskdr_workshop_board_page_dskdr.dart",
+        "ready": [
+          "Desk Mood Workshop",
+          "Add Board"
+        ],
+        "steps": [
+          {
+            "kind": "tap",
+            "label": "Workshop",
+            "expect": [
+              "Desk Mood Workshop"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "compose-photo",
+        "title": "新日记与桌面配图",
+        "evidence": "lib/dskdrDskdr@composerFlow_dskdr/dskdr_composer_flow_page_dskdr.dart",
+        "ready": [
+          "widget:DskdrComposerFlowPageDskdr",
+          "New Desk Moment",
+          "Next"
+        ],
+        "steps": [
+          {
+            "kind": "tap",
+            "label": "Journal",
+            "expect": [
+              "Desk Scene Journal"
+            ]
+          },
+          {
+            "kind": "tap",
+            "label": "Open composer",
+            "expect": [
+              "New Desk Moment"
+            ],
+            "source_ref": "source:lib/dskdrDskdr@journalFeed_dskdr/dskdr_journal_feed_page_dskdr.dart:213:11"
+          },
+          {
+            "kind": "tap",
+            "label": "Add a photo"
+          },
+          {
+            "kind": "tap",
+            "label": "Gallery"
+          },
+          {
+            "kind": "pick_image",
+            "label": "$first_photo"
+          }
+        ]
+      },
+      {
+        "id": "compose-details",
+        "title": "日记标题与心情",
+        "evidence": "lib/dskdrDskdr@composerFlow_dskdr/dskdr_composer_flow_page_dskdr.dart",
+        "ready": [
+          "Title your desk moment",
+          "Mood note"
+        ],
+        "steps": [
+          {
+            "kind": "tap",
+            "label": "Next",
+            "expect": [
+              "Title your desk moment"
+            ]
+          },
+          {
+            "kind": "fill",
+            "label": "Give this moment a title",
+            "value": "Evening desk journal"
+          },
+          {
+            "kind": "hide_keyboard"
+          }
+        ]
+      }
+    ]
+  }
+}

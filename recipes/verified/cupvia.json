@@ -1,0 +1,113 @@
+{
+  "commit": "d2bfe5daa91a22fb6c562d432e664e6de46c70a1",
+  "recipe": {
+    "summary": "月度咖啡日历、咖啡照片与心情、咖啡日历归档、咖啡标签图谱、咖啡节律回顾",
+    "targets": [
+      {
+        "id": "wall",
+        "title": "月度咖啡日历",
+        "evidence": "lib/xthzd_cupvia/xthzd_wall_grid/xthzd_wall_grid_view.dart",
+        "ready": [
+          "widget:XthzdWallGridView",
+          "cups"
+        ],
+        "steps": []
+      },
+      {
+        "id": "compose",
+        "title": "咖啡照片与心情",
+        "evidence": "lib/xthzd_cupvia/xthzd_cup_log/xthzd_compose_slot.dart",
+        "ready": [
+          "widget:XthzdComposeSlot",
+          "Mood",
+          "Calm"
+        ],
+        "steps": [
+          {
+            "kind": "tap",
+            "label": "icon:add_rounded",
+            "expect": [
+              "Add Cupvia"
+            ]
+          },
+          {
+            "kind": "tap",
+            "label": "Gallery"
+          },
+          {
+            "kind": "pick_image",
+            "label": "$first_photo"
+          },
+          {
+            "kind": "fill",
+            "label": "Optional supplement — photo stays the primary payload",
+            "value": "Latte by the window"
+          },
+          {
+            "kind": "hide_keyboard"
+          },
+          {
+            "kind": "tap",
+            "label": "Calm"
+          }
+        ]
+      },
+      {
+        "id": "wall-saved",
+        "title": "咖啡日历归档",
+        "evidence": "lib/xthzd_cupvia/xthzd_wall_grid/xthzd_wall_grid_view.dart",
+        "ready": [
+          "widget:XthzdWallGridView",
+          "cups"
+        ],
+        "steps": [
+          {
+            "kind": "tap",
+            "label": "Save Cupvia",
+            "expect": [
+              "widget:XthzdWallGridView",
+              "cups"
+            ],
+            "reveal": "up"
+          }
+        ]
+      },
+      {
+        "id": "tags",
+        "title": "咖啡标签图谱",
+        "evidence": "lib/xthzd_cupvia/xthzd_tag_atlas/xthzd_tag_atlas_view.dart",
+        "ready": [
+          "Tags",
+          "Tag-based faceting for monthly visual density"
+        ],
+        "steps": [
+          {
+            "kind": "tap",
+            "label": "Tags",
+            "expect": [
+              "Tag-based faceting for monthly visual density"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "recap",
+        "title": "咖啡节律回顾",
+        "evidence": "lib/xthzd_cupvia/xthzd_recap_hub/xthzd_recap_hub_view.dart",
+        "ready": [
+          "Recap",
+          "Visit rhythm"
+        ],
+        "steps": [
+          {
+            "kind": "tap",
+            "label": "Recap",
+            "expect": [
+              "Recap"
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

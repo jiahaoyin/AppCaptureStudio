@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+from io import BytesIO
 from pathlib import Path
 
 from .common import read, run, save, sha, tool
@@ -22,7 +23,81 @@ def storage_backend(source, commit):
     return "none"
 
 
-def materialize(plan,source,commit,dest,image_route=None):
+def validate_injection(plan, backend):
+    """Check the data contract consumed by the resource and adapter builders."""
+    from .analysis_evidence import repository_path
+
+    resources = plan.get("resources", [])
+    prefs = plan.get("preferences", [])
+    if (not isinstance(resources, list) or not isinstance(prefs, list)
+            or len(resources) > 20 or len(prefs) > 30):
+        raise ValueError("演示素材或注入数量超出范围")
+    if any(not isinstance(item, dict) for item in [*resources, *prefs]):
+        raise ValueError("演示素材与首选项需要对象数组")
+    if prefs and backend == "none":
+        raise ValueError("当前构建器没有该应用的存储适配器，请将 preferences 置空并通过内置样例或界面操作准备数据")
+    if backend == "farlon_hive" and prefs and prefs != [{"key": "kx7CoachMarksSeen", "type": "bool", "value": True}]:
+        raise ValueError("当前 Hive 适配器仅支持 kx7CoachMarksSeen=true，请通过界面操作准备其他业务数据")
+    names = set()
+    for resource in resources:
+        name = resource.get("name")
+        if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", name)
+                or name.casefold() in names or Path(name).is_reserved() or name.endswith(".")):
+            raise ValueError("演示素材文件名无效或重复，请使用唯一的英文文件名")
+        names.add(name.casefold())
+        kind = resource.get("kind")
+        if kind not in {"repo", "illustration", "speech", "text"}:
+            raise ValueError(f"素材 {name} 的 kind 需要 repo、illustration、speech 或 text")
+        if kind == "repo":
+            path = resource.get("source")
+            if (not isinstance(path, str) or not repository_path(path.replace("\\", "/"))
+                    or Path(path).suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp", ".wav", ".mp3", ".m4a"}):
+                raise ValueError(f"素材 {name} 需要仓库内图片或音频的相对路径")
+    keys = set()
+    types = {"string": str, "int": int, "bool": bool, "double": (int, float), "stringList": list, "file": str}
+    for pref in prefs:
+        key, kind, value = pref.get("key"), pref.get("type"), pref.get("value")
+        if (not isinstance(key, str) or not re.fullmatch(r"[\w.:-]{1,80}", key) or key in keys
+                or not isinstance(kind, str) or kind not in types or not isinstance(value, types[kind])
+                or (kind in {"double", "int"} and isinstance(value, bool))
+                or (kind == "stringList" and not all(isinstance(item, str) for item in value))
+                or (kind == "file" and value not in {item["name"] for item in resources})):
+            raise ValueError(f"演示首选项 {key} 的键名、type、value 或文件引用无法执行，请按实际类型补正")
+        keys.add(key)
+    try:
+        json.dumps(prefs, allow_nan=False)
+    except (ValueError, TypeError):
+        raise ValueError("演示首选项 value 需要可序列化的 JSON 值") from None
+
+
+def reuse_illustration(image_history, dest, out, receipt_key):
+    """Reuse an identical same-project request with intact, previously prepared bytes."""
+    from PIL import Image
+
+    for prior in sorted(image_history.glob("*/generated"), reverse=True):
+        if prior == dest or not (prior / "generated.json").is_file():
+            continue
+        receipt_path = prior / "image-receipts" / f"{receipt_key}.json"
+        if not receipt_path.is_file():
+            continue
+        try:
+            receipt = read(receipt_path)
+            data = (prior / "media" / out.name).read_bytes()
+            if (read(prior / "generated.json")["media"][out.name] != receipt["sha256"]
+                    or hashlib.sha256(data).hexdigest() != receipt["sha256"]):
+                continue
+            with Image.open(BytesIO(data)) as image:
+                if image.format != "PNG":
+                    continue
+                image.verify()
+        except (OSError, KeyError, TypeError, ValueError, SyntaxError):
+            continue
+        out.write_bytes(data)
+        return {**receipt, "reused_from_job": receipt.get("reused_from_job") or prior.parent.name}
+    return None
+
+
+def materialize(plan,source,commit,dest,image_route=None, *, image_history=None):
     resources=plan.get('resources',[]);prefs=plan.get('preferences',[])
     if not isinstance(resources,list) or not isinstance(prefs,list) or len(resources)>20 or len(prefs)>30:
         raise ValueError('演示素材或注入数量超出范围')
@@ -31,24 +106,18 @@ def materialize(plan,source,commit,dest,image_route=None):
         from .fusion import image_routes
         image_route=image_routes()['active'] or {}
     backend = storage_backend(source, commit) if prefs else "none"
-    if prefs and backend == "none":
-        raise ValueError("源码没有已支持的演示数据存储适配器。请重新分析，使用应用内置样例或通过界面操作准备数据。")
-    if backend == "farlon_hive" and prefs != [{"key":"kx7CoachMarksSeen","type":"bool","value":True}]:
-        raise ValueError("Farlon 的 Hive 适配器只支持标记截图引导已读。")
+    validate_injection(plan, backend)
     signature=hashlib.sha256(json.dumps([3,plan,commit,image_route,backend],sort_keys=True,ensure_ascii=False).encode()).hexdigest()
     marker=dest/'generated.json'
     if marker.is_file():
         old=read(marker)
         if old['signature']==signature and all((media/n).is_file() and sha(media/n)==h for n,h in old['media'].items()):return old
-    assets={}; seen=set(); receipts=[]; gallery=[]
+    assets={}; receipts=[]; gallery=[]
     for item in resources:
         name=item['name'];kind=item['kind']
-        if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,79}',name) or name.casefold() in seen or Path(name).is_reserved() or name.endswith('.')):
-            raise ValueError('演示素材文件名无效或重复')
-        seen.add(name.casefold());out=media/name
+        out=media/name
         if kind=='repo':
-            rel=item['source'];parts=rel.replace('\\','/').split('/')
-            if not re.fullmatch(r'[\w /.-]+',rel) or any(p in ('.','..','') for p in parts) or Path(rel).suffix.lower() not in {'.png','.jpg','.jpeg','.webp','.wav','.mp3','.m4a'}:raise ValueError('不支持该仓库资源路径')
+            rel=item['source'].replace('\\','/')
             obj=f'{commit}:./{rel}';git=tool('git')
             if int(run([git,'cat-file','-s',obj],source))>20*1024*1024:raise ValueError('演示素材大于 20 MiB')
             out.write_bytes(run([git,'show',obj],source))
@@ -57,15 +126,24 @@ def materialize(plan,source,commit,dest,image_route=None):
             prompt=item.get('text','')
             if out.suffix.lower()!='.png' or not isinstance(prompt,str) or not 1<=len(prompt.strip())<=2000:
                 raise ValueError('生成插图需要 PNG 文件名及明确的素材描述')
-            if not image_route or not image_route.get('ready'):raise ValueError('工具原图需要可用的文生图渠道，请在平台生产中配置')
+            if not image_route or not image_route.get('provider') or not image_route.get('model'):
+                raise ValueError(f'演示图 {name} 需要文生图渠道，请在平台生产中配置')
             key=hashlib.sha256(json.dumps([prompt,image_route['provider'],image_route['model'],name]).encode()).hexdigest()
             stamp=dest/'image-receipts'/(key+'.json')
             receipt=read(stamp) if stamp.is_file() else {}
             if not out.is_file() or receipt.get('sha256')!=sha(out):
-                actual=owner_call(dict(operation='illustration',out=str(out.resolve()),prompt=prompt,
-                                       provider=image_route['provider'],model=image_route['model']))
-                receipt=dict(name=name,requested_provider=image_route['provider'],requested_model=image_route['model'],
-                             **actual,sha256=sha(out))
+                receipt = reuse_illustration(image_history, dest, out, key) if image_history else None
+                if not receipt:
+                    channel = f"{image_route['provider']} / {image_route['model']}"
+                    if not image_route.get('ready'):
+                        raise ValueError(f"演示图 {name} 的文生图渠道未就绪（{channel}）")
+                    try:
+                        actual=owner_call(dict(operation='illustration',out=str(out.resolve()),prompt=prompt,
+                                               provider=image_route['provider'],model=image_route['model']))
+                        receipt=dict(name=name,requested_provider=image_route['provider'],requested_model=image_route['model'],
+                                     **actual,sha256=sha(out))
+                    except (OSError, ValueError) as exc:
+                        raise ValueError(f"演示图 {name}（{channel}）准备失败：{exc}") from exc
                 save(stamp,receipt)
             receipts.append(receipt)
         elif kind in ('text','speech'):
@@ -100,11 +178,6 @@ Future<void> prepareCapture() async {
 }
 """
     elif backend == "shared_preferences":
-        used=set();types={'string':str,'int':int,'bool':bool,'double':(int,float),'stringList':list,'file':str}
-        for pref in prefs:
-            k,t,v=pref['key'],pref['type'],pref['value']
-            if not re.fullmatch(r'[\w.:-]{1,80}',k) or k in used or t not in types or not isinstance(v,types[t]) or (t in ('double','int') and isinstance(v,bool)) or (t=='stringList' and not all(isinstance(x,str) for x in v)) or (t=='file' and v not in assets):raise ValueError('无效的演示键、数据类型或文件引用')
-            used.add(k)
         encoded=base64.b64encode(json.dumps(prefs,allow_nan=False).encode()).decode('ascii')
         adapter="""import 'dart:convert';
 import 'dart:io';

@@ -30,6 +30,7 @@ RECOVERY_GUIDANCE = {
     "build_timeout": "请在工作站核对本地 SDK 和构建日志。",
     "interrupted": "可在工作站查看已保存的生产结果。",
     "terms": "请先在模拟器核对并处理应用的首启条款，然后在本卡授权继续采集。",
+    "permission": "请核对设备上的系统权限提示，处理后继续采集。",
 }
 MAX_CARD_DETAIL = 500
 MAX_REASON = 380

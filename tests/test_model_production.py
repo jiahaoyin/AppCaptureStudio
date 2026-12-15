@@ -16,14 +16,50 @@ from studio.seeding import materialize
 
 
 class ModelProductionTests(TestCase):
+    def test_fill_reacquires_shifted_focus_and_reads_edited_value(self):
+        from studio.models import Action
+        device = Device.__new__(Device)
+        device.probe = True
+        device.foreground = Mock()
+        device.adb = Mock()
+        field = dict(label="Trip label", x=50, y=100, editable=True, inputFocus=True)
+        device.flutter_labels = Mock(side_effect=[
+            [{**field, "inputFocus": False}], [{**field, "inputFocus": False}], [field],
+            [field, dict(label="June trip", x=50, y=100, editable=False, fieldValue=True)],
+        ])
+        with patch("studio.capture.time.sleep"):
+            point = device._fill_field("Trip label", Action(kind="fill", label="Trip label", value="June trip"), (50, 260))
+        self.assertEqual(point, (50, 100))
+        self.assertEqual([call.args for call in device.adb.call_args_list],
+                         [("shell","input","tap","50","100"), ("shell","input","text","June%strip")])
+
+    def test_caliro_model_repair_cannot_rewrite_verified_carousel(self):
+        recipe = Recipe(targets=[
+            {"id": f"view-{i}", "title": f"View {i}", "ready": "Vivienne Ashford"} for i in range(4)
+        ])
+        previous = recipe.model_dump()
+        recipe.targets[2].ready = "New marker"
+        planning.validate_repair_prefix(recipe, {}, previous, {}, ["view-0", "view-1"])
+        recipe.targets[0].ready = ["Vivienne Ashford", "Marcus Delaine"]
+        with self.assertRaisesRegex(ValueError, "必须原样保留"):
+            planning.validate_repair_prefix(recipe, {}, previous, {}, ["view-0", "view-1"])
+
+    def test_indexed_selector_counts_distinct_positions_and_uses_exact_matches(self):
+        entries = [("clock", (20, 60)), ("clock", (10, 30)), ("clock", (10, 30)),
+                   ("clock parts", (1, 1))]
+        self.assertEqual(Device.match_point(entries, "clock", None), (None, 2))
+        self.assertEqual(Device.match_point(entries, "clock", 1), ((10, 30), 2))
+        self.assertEqual(Device.match_point(entries, "clock", 2), ((20, 60), 2))
+        self.assertEqual(Device.match_point(entries, "clock", 3), (None, 2))
+
     def test_visible_flutter_error_is_rejected_even_when_page_labels_are_present(self):
         device = Device.__new__(Device)
         device.package = "example.app"
         device.probe_dir = "code_cache"
-        device.adb = Mock(side_effect=[b"", b"", json.dumps([
+        device.adb = Mock(return_value=b"code_cache\n" + json.dumps([
             {"label": "Home", "x": 20, "y": 40},
             {"label": "BoxConstraints error", "x": 160, "y": 320, "render_error": True},
-        ]).encode()])
+        ]).encode())
         with patch("studio.capture.time.sleep"), self.assertRaisesRegex(ValueError, "BoxConstraints error"):
             device.flutter_labels()
 
@@ -40,12 +76,15 @@ class ModelProductionTests(TestCase):
         proof = {"screens": {"lib/home.dart": ["Home"]}, "assets": [],
                  "preference_keys": ["demo_ready"], "preference_types": {"demo_ready": "bool"}}
         raw = {"profile": {"positioning": "Test", "features": [{"name": "Home", "evidence": "lib/home.dart"}]},
+               "recipe": {"targets": [{"id": f"view-{i}", "title": "Home", "ready": "Home"} for i in range(4)]},
                "injection": {"reason": "Test", "preferences": [{"key": "demo_ready", "type": "string", "value": "true"}]}}
-        with self.assertRaisesRegex(ValueError, "demo_ready.*bool"):
-            planning.validate_plan(raw, proof, "shared_preferences")
+        warnings = []
+        planning.validate_plan(raw, proof, "shared_preferences", warnings=warnings)
+        self.assertTrue(any(note["rule"] == "preference_type" for note in warnings))
         raw["injection"]["preferences"][0]["key"] = "JoinPix"
-        with self.assertRaisesRegex(ValueError, "没有源码依据"):
-            planning.validate_plan(raw, proof, "shared_preferences")
+        warnings = []
+        planning.validate_plan(raw, proof, "shared_preferences", warnings=warnings)
+        self.assertTrue(any(note["rule"] == "preference_source" for note in warnings))
 
     def test_joinpix_recipe_opens_the_picker_from_the_correct_control(self):
         from studio.joinpix_recipe import capture_recipe
@@ -81,7 +120,7 @@ class ModelProductionTests(TestCase):
         nodes.assert_not_called()
         device.adb.assert_not_called()
 
-    def test_model_request_uses_128k_and_medium_and_rejects_truncated_content(self):
+    def test_model_request_uses_128k_and_max_and_rejects_truncated_content(self):
         model = "deepseek-v4.1-flash"
         channel = {"model": model, "api_base": "https://example.invalid", "api_key": "fixture"}
         modules = {
@@ -97,7 +136,7 @@ class ModelProductionTests(TestCase):
                 fusion_runtime.execute(request)
         body = post.call_args.kwargs["json"]
         self.assertEqual(body["max_tokens"], 131072)
-        self.assertEqual(body["reasoning_effort"], "medium")
+        self.assertEqual(body["reasoning_effort"], "max")
         self.assertEqual(body["thinking"], {"type": "enabled"})
         self.assertEqual(body["response_format"], {"type": "json_object"})
 
@@ -166,6 +205,19 @@ class ModelProductionTests(TestCase):
         self.assertEqual(failed.exception.missing, ("All",))
         self.assertEqual(failed.exception.screen_labels, ("Install",))
 
+    def test_scoped_route_text_must_be_inside_the_visible_page(self):
+        device = Device.__new__(Device)
+        device.probe = True
+        device.flutter_labels = Mock(return_value=[
+            {"label": "Open", "owners": ["Home"]}, {"label": "Editor", "owners": ["Sheet"]},
+        ])
+        with patch("studio.capture.time.monotonic", side_effect=[0, 1, 23]), patch("studio.capture.time.sleep"):
+            with self.assertRaises(PageWaitError) as failed:
+                device.wait_page(["widget:Sheet", "Open"])
+        self.assertEqual(failed.exception.missing, ("Open",))
+        device.flutter_labels.return_value = [{"label": "Artist’s\n  tools", "owners": ["Sheet"]}]
+        device.wait_page(["widget:Sheet", "Artist's tools"])
+
     def test_feedback_is_rejected_as_target_but_can_appear_on_main_page(self):
         targets = [
             {"id": f"view-{i}", "title": f"View {i}", "ready": f"Heading {i}"} for i in range(4)
@@ -175,6 +227,17 @@ class ModelProductionTests(TestCase):
             planning.validate_capture_targets(Recipe.model_validate({"targets": targets}))
         targets[1]["title"] = "艺术字编辑"
         planning.validate_capture_targets(Recipe.model_validate({"targets": targets}))
+
+    def test_report_menu_is_excluded_but_business_reports_remain_eligible(self):
+        targets = [{"id": f"view-{i}", "title": f"View {i}", "ready": f"Heading {i}"} for i in range(4)]
+        targets[3]["ready"] = ["Report Content", "Skip This"]
+        with self.assertRaisesRegex(ValueError, "举报操作"):
+            planning.validate_capture_targets(Recipe.model_validate({"targets": targets}))
+        with self.assertRaisesRegex(PageWaitError, "report content"):
+            Device.check_feedback(["Exhibition Atlas", "Report Content", "Skip This"])
+        targets[3]["ready"] = ["Monthly Report", "Cancel"]
+        planning.validate_capture_targets(Recipe.model_validate({"targets": targets}))
+        Device.check_feedback(targets[3]["ready"])
 
     def test_keyboard_dismissal_waits_for_android_to_hide_it(self):
         device = Device.__new__(Device)
@@ -226,6 +289,53 @@ class ModelProductionTests(TestCase):
         self.assertNotIn("raw field value", "\n".join(log))
         self.assertNotIn("pydantic", "\n".join(log))
 
+    def test_static_tab_diagnostics_do_not_spend_model_repair_rounds(self):
+        pages = ["FeedPage", "PrepPage", "PlansPage", "ProfilePage"]
+        paths = [f"lib/page{i}.dart" for i in range(4)]
+        navigation = {path: {"widgets": [page, "_" + page + "Tile"]}
+                      for path, page in zip(paths, pages)}
+        navigation["lib/shell.dart"] = {"main_tabs": [
+            {"page": page, "bar": "DotNavigationBar", "runtime_icon": f"icon:tab{i}"}
+            for i, page in enumerate(pages)
+        ]}
+        proof = {"screens": dict.fromkeys(paths, ["Content"]), "navigation_evidence": navigation,
+                 "assets": [], "preference_keys": []}
+        raw = {
+            "profile": {"positioning": "Meal planning", "features": [{"name": "Feed", "evidence": paths[0]}]},
+            "recipe": {"summary": "Main tabs", "targets": [
+                {"id": f"page-{i}", "title": page, "ready": [page], "evidence": paths[i]}
+                for i, page in enumerate(pages)
+            ]},
+            "injection": {"reason": "Built-in content"},
+        }
+        for index, target in enumerate(raw["recipe"]["targets"][1:], 1):
+            target["steps"] = [{"kind": "tap", "label": f"icon:tab{index}", "within": "DotNavigationBar",
+                                "before": [pages[index - 1]], "expect": [pages[index]]}]
+        missing = json.loads(json.dumps(raw))
+        for target in missing["recipe"]["targets"]:
+            target.update(evidence=paths[0], ready=["FeedPage"])
+        channels = [{"key": "STYLE_ANALYZER", "ready": True, "model": "test-planner"}]
+        cfg = {"commit": "abc", "platform": {"record": {"app_name": "TabTest"}, "document": {}}}
+        with (
+            TemporaryDirectory() as directory,
+            patch.object(planning, "evidence", return_value=proof),
+            patch.object(planning.fusion, "channels", return_value=channels),
+            patch.object(planning.fusion, "owner_call", side_effect=[
+                {"result": missing}, {"result": missing}, {"result": raw},
+            ]) as owner,
+        ):
+            plan = planning.analyze(cfg, Path(directory), lambda message: None)
+        self.assertEqual(owner.call_count, 1)
+        self.assertEqual(plan["repair_attempts"], [])
+        self.assertEqual(plan["retry_counts"], {"response": 0, "format": 0})
+        self.assertTrue(any(note["rule"] == "tab_coverage" for note in plan["validation_warnings"]))
+        self.assertEqual([target["ready"] for target in plan["recipe"]["targets"]], [["FeedPage"]] * 4)
+        raw["recipe"]["targets"][1]["steps"][0]["within"] = "UnknownBar"
+        warnings = []
+        recipe, _, _ = planning.validate_plan(raw, proof, "none", warnings=warnings)
+        self.assertEqual(recipe.targets[1].steps[0].within, "UnknownBar")
+        self.assertTrue(any(note["rule"] == "container" for note in warnings))
+
     def test_model_repair_resumes_validation_turn_after_transport_failure(self):
         screen = "lib/home.dart"
         proof = {"screens": {screen: ["Home", "Next"]}, "assets": [], "preference_keys": []}
@@ -252,6 +362,89 @@ class ModelProductionTests(TestCase):
                 planning.analyze(cfg, base, lambda message: None)
             self.assertEqual(send.call_args.args[0]["messages"], pending)
 
+    def test_response_and_format_retries_have_separate_persisted_budgets(self):
+        proof = {"screens": {}, "assets": [], "preference_keys": []}
+        config = {"commit": "fixture", "platform": {"record": {"app_name": "Fixture"}, "document": {}}}
+        raw = {"recipe": {"targets": [
+            {"id": f"view-{i}", "title": "View", "ready": "Page"} for i in range(4)
+        ]}}
+        responses = [ValueError("JSONDecodeError")] * 3 + [{"result": {}}] * 3 + [{"result": raw}]
+        with TemporaryDirectory() as directory, \
+                patch.object(planning, "evidence", return_value=proof), \
+                patch.object(planning.fusion, "channels", return_value=[
+                    {"key": "STYLE_ANALYZER", "ready": True, "model": "fixture"}]), \
+                patch.object(planning.fusion, "owner_call", side_effect=responses) as owner:
+            base = Path(directory)
+            plan = planning.analyze(config, base, Mock())
+            self.assertEqual(owner.call_count, 7)
+            self.assertEqual(plan["retry_counts"], {"response": 3, "format": 3})
+            self.assertFalse((base / "analysis-session.json").exists())
+
+    def test_exhausted_format_session_does_not_restart_on_worker_reentry(self):
+        from studio.common import read
+        from studio.workflow import _reset_model_retry_budget
+
+        config = {"commit": "fixture", "platform": {"record": {"app_name": "Fixture"}, "document": {}}}
+        with TemporaryDirectory() as directory, \
+                patch.object(planning, "evidence", return_value={"screens": {}, "assets": []}), \
+                patch.object(planning.fusion, "channels", return_value=[
+                    {"key": "STYLE_ANALYZER", "ready": True, "model": "fixture"}]), \
+                patch.object(planning.fusion, "owner_call", return_value={"result": {}}) as owner:
+            base = Path(directory)
+            with self.assertRaisesRegex(ValueError, "需要人工处理"):
+                planning.analyze(config, base, Mock())
+            self.assertEqual(owner.call_count, 4)
+            session = read(base / "analysis-session.json")
+            self.assertEqual(session["retry_counts"], {"response": 0, "format": 4})
+            with self.assertRaisesRegex(ValueError, "显式继续任务"):
+                planning.analyze(config, base, Mock())
+            self.assertEqual(owner.call_count, 4)
+            _reset_model_retry_budget(base)
+            reset = read(base / "analysis-session.json")
+            self.assertEqual(reset["messages"], session["messages"])
+            self.assertFalse(reset["exhausted"])
+            owner.side_effect = ValueError("fresh round")
+            with self.assertRaisesRegex(ValueError, "fresh round"):
+                planning.analyze(config, base, Mock())
+            self.assertEqual(owner.call_count, 5)
+
+    def test_repair_can_update_startup_and_verified_prefix_without_static_rejection(self):
+        old = Recipe(entry_ready=["Home"], targets=[
+            {"id": f"view-{i}", "title": "View", "ready": "Home"} for i in range(4)
+        ]).model_dump()
+        revised = {**old, "startup_steps": [{"kind": "hide_keyboard"}]}
+        raw = {"recipe": revised, "injection": {"reason": "Use built-in data"}}
+        config = {"commit": "fixture", "platform": {"record": {"app_name": "Fixture"}, "document": {}},
+                  "observations": {"target": "view-1", "verified_prefix": ["view-0"]},
+                  "reference_recipe": old, "reference_injection": {}, "reference_commit": "fixture"}
+        with TemporaryDirectory() as directory, \
+                patch.object(planning, "evidence", return_value={"screens": {}, "assets": []}), \
+                patch.object(planning.fusion, "channels", return_value=[
+                    {"key": "STYLE_ANALYZER", "ready": True, "model": "fixture"}]), \
+                patch.object(planning.fusion, "owner_call", return_value={"result": raw}) as owner:
+            result = planning.analyze(config, Path(directory), Mock())
+        owner.assert_called_once()
+        self.assertEqual(result["recipe"]["startup_steps"][0]["kind"], "hide_keyboard")
+        self.assertTrue(any(note["rule"] == "verified_prefix" for note in result["validation_warnings"]))
+        self.assertEqual(result["retry_counts"], {"response": 0, "format": 0})
+
+    def test_injection_validation_checks_the_builder_contract_without_source_guessing(self):
+        from studio.seeding import validate_injection
+
+        plan = {"resources": [{"name": "sample.png", "kind": "repo", "source": "assets@demo/photo (1).png"}],
+                "preferences": [{"key": "first_launch_agreed", "type": "bool", "value": True}]}
+        validate_injection(plan, "shared_preferences")
+        plan["preferences"][0]["value"] = "true"
+        with self.assertRaisesRegex(ValueError, "type.*value"):
+            validate_injection(plan, "shared_preferences")
+        plan["preferences"][0]["value"] = True
+        with self.assertRaisesRegex(ValueError, "存储适配器"):
+            validate_injection(plan, "none")
+        plan["preferences"] = []
+        plan["resources"][0]["source"] = "../photo.png"
+        with self.assertRaisesRegex(ValueError, "仓库内"):
+            validate_injection(plan, "none")
+
     def test_illustration_plan_uses_app_evidence_and_passes_brief_to_image_provider(self):
         screen = "lib/screens/crop_page.dart"
         palette = "lib/theme/app_palette.dart"
@@ -272,11 +465,14 @@ class ModelProductionTests(TestCase):
             "palette-blob": b"Color(0xff356078); Color(0x80356078);",
         }
 
-        def read_git(argv, source):
+        def read_git(argv, source, *, input=None):
             if argv[1] == "ls-tree":
                 return tree
-            self.assertEqual(argv[1:3], ["cat-file", "blob"])
-            return blobs[argv[-1]]
+            self.assertEqual(argv[1:3], ["cat-file", "--batch"])
+            return b"".join(
+                f"{oid} blob {len(blobs[oid])}\n".encode() + blobs[oid] + b"\n"
+                for oid in input.decode().splitlines()
+            )
 
         def owner_call(request):
             if request["operation"] == "analyze":
@@ -336,12 +532,16 @@ class ModelProductionTests(TestCase):
                 "source": str(root),
                 "root": str(root),
                 "commit": "abc",
+                "fusion_id": "test-record",
                 "platform": {
                     "record": {"app_name": "CropLab"},
                     "document": {"text": document},
                 },
             }
-            analysis = planning.analyze(config, root, lambda message: None)
+            with patch.object(planning, "DATA", root):
+                analysis = planning.analyze(config, root / "first", lambda message: None)
+                cached = planning.analyze(config, root / "second", lambda message: None)
+                self.assertEqual(cached, analysis)
             result = materialize(analysis["injection"], root, "abc", root / "generated", route)
             self.assertEqual(result["gallery"], [image_name])
             self.assertEqual(

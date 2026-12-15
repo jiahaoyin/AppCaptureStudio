@@ -1,0 +1,220 @@
+{
+  "commit": "0b76bf28eaf723914e21d543394940124f08029e",
+  "recipe": {
+    "summary": "从启动页关闭首启提示后，通过底部导航明确切到 Booth；展示空条带，打开 Presets 选中 Retro Hush 4-cut，逐格从系统相册导入四张同场景不同姿势的插画填满四格；打开保存方式面板，选择 Standard save 后到 Roll 查看刚保存的本地条带。",
+    "setup": [],
+    "targets": [
+      {
+        "id": "booth-home",
+        "title": "拍照亭起始页",
+        "evidence": "lib/onyx_ui/booth/onyx_booth_view.dart",
+        "ready": [
+          "Booth",
+          "Presets",
+          "Tap to fill"
+        ],
+        "ready_excludes": [],
+        "skip_steps_if_ready": false,
+        "steps": []
+      },
+      {
+        "id": "style-presets",
+        "title": "风格预设选择",
+        "evidence": "lib/onyx_ui/booth/onyx_booth_view.dart",
+        "ready": [
+          "Style presets",
+          "Retro Hush 4-cut"
+        ],
+        "ready_excludes": [],
+        "skip_steps_if_ready": false,
+        "steps": [
+          {
+            "kind": "tap",
+            "label": "Presets",
+            "expect": [
+              "Style presets",
+              "Retro Hush 4-cut"
+            ],
+            "before": [
+              "Booth",
+              "Presets",
+              "Tap to fill"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "add-photo-sheet",
+        "title": "逐格添加照片入口",
+        "evidence": "lib/onyx_ui/onyx_shared/onyx_image_source_picker.dart",
+        "ready": [
+          "Add a photo",
+          "Choose from Library"
+        ],
+        "ready_excludes": [],
+        "skip_steps_if_ready": false,
+        "steps": [
+          {
+            "kind": "tap",
+            "label": "Retro Hush 4-cut",
+            "expect": [
+              "Booth",
+              "Presets",
+              "Tap to fill"
+            ],
+            "before": [
+              "Style presets",
+              "Retro Hush 4-cut"
+            ]
+          },
+          {
+            "kind": "tap",
+            "label": "Tap to fill",
+            "expect": [
+              "Add a photo",
+              "Choose from Library"
+            ],
+            "match_index": 1
+          }
+        ]
+      },
+      {
+        "id": "save-export",
+        "title": "成片保存方式",
+        "evidence": "lib/onyx_ui/onyx_shared/onyx_strip_export_mode.dart",
+        "ready": [
+          "Save your strip",
+          "Standard save"
+        ],
+        "ready_excludes": [],
+        "skip_steps_if_ready": false,
+        "steps": [
+          {
+            "kind": "tap",
+            "label": "Choose from Library",
+            "before": [
+              "Add a photo",
+              "Choose from Library"
+            ]
+          },
+          {
+            "kind": "pick_image",
+            "label": "$photo_1"
+          },
+          {
+            "kind": "tap",
+            "label": "Tap to fill",
+            "expect": [
+              "Add a photo",
+              "Choose from Library"
+            ],
+            "match_index": 1
+          },
+          {
+            "kind": "tap",
+            "label": "Choose from Library",
+            "before": [
+              "Add a photo",
+              "Choose from Library"
+            ]
+          },
+          {
+            "kind": "pick_image",
+            "label": "$photo_2"
+          },
+          {
+            "kind": "tap",
+            "label": "Tap to fill",
+            "expect": [
+              "Add a photo",
+              "Choose from Library"
+            ],
+            "match_index": 1
+          },
+          {
+            "kind": "tap",
+            "label": "Choose from Library",
+            "before": [
+              "Add a photo",
+              "Choose from Library"
+            ]
+          },
+          {
+            "kind": "pick_image",
+            "label": "$photo_3"
+          },
+          {
+            "kind": "tap",
+            "label": "Tap to fill",
+            "expect": [
+              "Add a photo",
+              "Choose from Library"
+            ],
+            "match_index": 1
+          },
+          {
+            "kind": "tap",
+            "label": "Choose from Library",
+            "before": [
+              "Add a photo",
+              "Choose from Library"
+            ]
+          },
+          {
+            "kind": "pick_image",
+            "label": "$photo_4"
+          },
+          {
+            "kind": "tap",
+            "label": "Save Strip",
+            "expect": [
+              "Save your strip",
+              "Standard save"
+            ],
+            "retry_on": [
+              "Booth",
+              "Save Strip"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "roll-saved-strip",
+        "title": "本地 Roll 中的成片",
+        "evidence": "lib/onyx_ui/roll/onyx_roll_view.dart",
+        "ready": [
+          "Your strips",
+          "All frames"
+        ],
+        "ready_excludes": [],
+        "skip_steps_if_ready": false,
+        "steps": [
+          {
+            "kind": "tap",
+            "label": "Standard save",
+            "expect": [
+              "Presets"
+            ],
+            "before": [
+              "Save your strip",
+              "Standard save"
+            ]
+          },
+          {
+            "kind": "tap",
+            "label": "Roll",
+            "expect": [
+              "Your strips",
+              "All frames"
+            ]
+          }
+        ]
+      }
+    ],
+    "entry_ready": [
+      "Booth",
+      "Presets",
+      "Tap to fill"
+    ]
+  }
+}

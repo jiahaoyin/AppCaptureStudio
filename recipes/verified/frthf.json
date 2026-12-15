@@ -1,0 +1,104 @@
+{
+  "commit": "d8eece836a901c9596fdaf69eb180910bb5d2860",
+  "recipe": {
+    "summary": "咖啡馆马赛克墙、咖啡笔记详情、收藏标签选择、配图咖啡笔记草稿",
+    "targets": [
+      {
+        "id": "mosaic-wall",
+        "title": "咖啡馆马赛克墙",
+        "evidence": "lib/frthf@feed_frthf/frthf_mosaic_wall_page_frthf.dart",
+        "ready": [
+          "Cafe Mosaic Wall",
+          "Morning Foam Rings"
+        ],
+        "steps": []
+      },
+      {
+        "id": "entry-detail",
+        "title": "咖啡笔记详情",
+        "evidence": "lib/frthf@detail_frthf/frthf_detail_page_frthf.dart",
+        "ready": [
+          "Warm Glow",
+          "Cool Stone"
+        ],
+        "steps": [
+          {
+            "kind": "tap",
+            "label": "Morning Foam Rings",
+            "expect": [
+              "Warm Glow"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "pin-tag-sheet",
+        "title": "收藏标签选择",
+        "evidence": "lib/frthf@detail_frthf/frthf_detail_page_frthf.dart",
+        "ready": [
+          "Favourite",
+          "Return Visit"
+        ],
+        "steps": [
+          {
+            "kind": "tap",
+            "label": "Bookmark",
+            "expect": [
+              "Favourite",
+              "Return Visit"
+            ],
+            "source_ref": "source:lib/frthf@detail_frthf/frthf_detail_page_frthf.dart:448:18"
+          }
+        ]
+      },
+      {
+        "id": "photo-note",
+        "title": "配图咖啡笔记草稿",
+        "evidence": "lib/frthf@create_frthf/frthf_create_note_sheet_frthf.dart",
+        "ready": [
+          "Title",
+          "Caption"
+        ],
+        "steps": [
+          {
+            "kind": "back"
+          },
+          {
+            "kind": "back",
+            "expect": [
+              "Cafe Mosaic Wall"
+            ]
+          },
+          {
+            "kind": "tap",
+            "label": "icon:add_rounded",
+            "expect": [
+              "Title"
+            ]
+          },
+          {
+            "kind": "tap",
+            "label": "Tap to add photo"
+          },
+          {
+            "kind": "tap",
+            "label": "Choose from gallery"
+          },
+          {
+            "kind": "pick_image",
+            "label": "$first_photo"
+          },
+          {
+            "kind": "fill",
+            "label": "Title",
+            "value": "A quiet corner",
+            "source_ref": "source:lib/frthf@create_frthf/frthf_create_note_sheet_frthf.dart:612:29"
+          },
+          {
+            "kind": "hide_keyboard"
+          }
+        ]
+      }
+    ]
+  }
+}

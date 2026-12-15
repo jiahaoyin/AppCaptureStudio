@@ -21,9 +21,9 @@ class UIAssetsTest(TestCase):
                 second = server.ui_index()
 
             self.assertEqual(first.headers["Cache-Control"], "no-store")
-            old_appearance, old_style, old_app = first.body.splitlines()
-            new_appearance, new_style, new_app = second.body.splitlines()
+            old = dict(zip(server.UI_ASSETS, first.body.splitlines()))
+            new = dict(zip(server.UI_ASSETS, second.body.splitlines()))
+            old_style, new_style = old.pop("style.css"), new.pop("style.css")
             self.assertIn(b"/style.css?v=", new_style)
             self.assertNotEqual(old_style, new_style)
-            self.assertEqual(old_appearance, new_appearance)
-            self.assertEqual(old_app, new_app)
+            self.assertEqual(old, new)

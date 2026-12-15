@@ -1,0 +1,165 @@
+{
+  "commit": "bf27d91df604c5993bead96472f64136d8d64fe4",
+  "recipe": {
+    "summary": "展示宴会管理、宾客名册、座位布局和新建宴会表单。",
+    "entry_ready": [
+      "Seating fill",
+      "New Banquet"
+    ],
+    "startup_steps": [
+      {
+        "kind": "tap",
+        "label": "checkbox:unchecked",
+        "value": "",
+        "before": [
+          "Before you host",
+          "checkbox:unchecked"
+        ],
+        "expect": [
+          "Before you host",
+          "checkbox:checked",
+          "Agree"
+        ]
+      },
+      {
+        "kind": "tap",
+        "label": "Agree",
+        "value": "",
+        "before": [
+          "Before you host",
+          "checkbox:checked",
+          "Agree"
+        ],
+        "expect": [
+          "Seating fill",
+          "New Banquet"
+        ]
+      }
+    ],
+    "setup": [],
+    "targets": [
+      {
+        "id": "banquet-shelf",
+        "title": "宴会总览及入座进度",
+        "evidence": "lib/bokv_shelf/bokv_banquet_shelf_view.dart",
+        "ready": [
+          "Seating fill",
+          "New Banquet"
+        ],
+        "ready_excludes": [],
+        "skip_steps_if_ready": false,
+        "steps": []
+      },
+      {
+        "id": "guest-folio",
+        "title": "宾客名册与分组统计",
+        "evidence": "lib/bokv_folio/bokv_banquet_folio_view.dart",
+        "ready": [
+          "Search guests",
+          "Folio summary"
+        ],
+        "ready_excludes": [],
+        "skip_steps_if_ready": false,
+        "steps": [
+          {
+            "kind": "tap",
+            "label": "Guests",
+            "value": "",
+            "before": [
+              "Seating fill",
+              "New Banquet"
+            ],
+            "expect": [
+              "Search guests",
+              "Folio summary"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "seating-canvas",
+        "title": "桌位布局与座位检查",
+        "evidence": "lib/bokv_shelf/bokv_banquet_canvas_view.dart",
+        "ready": [
+          "Head Table",
+          "Check seating"
+        ],
+        "ready_excludes": [],
+        "skip_steps_if_ready": false,
+        "steps": [
+          {
+            "kind": "tap",
+            "label": "Banquets",
+            "value": "",
+            "before": [
+              "Search guests",
+              "Folio summary"
+            ],
+            "expect": [
+              "Seating fill",
+              "New Banquet"
+            ]
+          },
+          {
+            "kind": "tap",
+            "label": "Mia's Garden Birthday",
+            "value": "",
+            "before": [
+              "Seating fill",
+              "New Banquet"
+            ],
+            "expect": [
+              "Head Table",
+              "Check seating"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "banquet-plan",
+        "title": "新建宴会表单",
+        "evidence": "lib/bokv_shelf/bokv_banquet_plan_form_sheet.dart",
+        "ready": [
+          "Banquet name",
+          "Save"
+        ],
+        "ready_excludes": [],
+        "skip_steps_if_ready": false,
+        "steps": [
+          {
+            "kind": "back",
+            "label": "",
+            "value": "",
+            "expect": [
+              "Seating fill",
+              "New Banquet"
+            ]
+          },
+          {
+            "kind": "tap",
+            "label": "New Banquet",
+            "value": "",
+            "before": [
+              "Seating fill",
+              "New Banquet"
+            ],
+            "expect": [
+              "Banquet name",
+              "Save"
+            ]
+          },
+          {
+            "kind": "fill",
+            "label": "Banquet name",
+            "value": "Evening Garden Banquet"
+          },
+          {
+            "kind": "hide_keyboard",
+            "label": "",
+            "value": ""
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,112 @@
+{
+  "commit": "d41ce54aab4e03c550f065351d8cd2bcfc7af648",
+  "recipe": {
+    "summary": "花期提醒工作台、每周配图提醒草稿、已保存的花期提醒、花期活动记录、周期规则库",
+    "targets": [
+      {
+        "id": "hub",
+        "title": "花期提醒工作台",
+        "evidence": "lib/uhlqm_florva/uhlqm_remind_hub/uhlqm_hub_lane.dart",
+        "ready": [
+          "Florva Hub",
+          "Compose reminder"
+        ],
+        "steps": []
+      },
+      {
+        "id": "compose",
+        "title": "每周配图提醒草稿",
+        "evidence": "lib/uhlqm_florva/uhlqm_remind_hub/uhlqm_composer_sheet.dart",
+        "ready": [
+          "widget:UhlqmComposerSheet",
+          "Photo memo (optional)"
+        ],
+        "ready_excludes": ["Choose from Gallery"],
+        "steps": [
+          {
+            "kind": "tap",
+            "label": "Compose reminder",
+            "expect": [
+              "Quick florva reminder"
+            ],
+            "source_ref": "source:lib/uhlqm_florva/uhlqm_remind_hub/uhlqm_hub_lane.dart:231:11"
+          },
+          {
+            "kind": "fill",
+            "label": "Reminder name",
+            "value": "Peony Sunday",
+            "expect": ["Peony Sunday"],
+            "source_ref": "source:lib/uhlqm_florva/uhlqm_remind_hub/uhlqm_composer_sheet.dart:185:15"
+          },
+          {
+            "kind": "hide_keyboard"
+          },
+          {
+            "kind": "tap",
+            "label": "Gallery",
+            "within": "UhlqmPillButton",
+            "reveal": "up"
+          },
+          {
+            "kind": "pick_image",
+            "label": "$first_photo"
+          }
+        ]
+      },
+      {
+        "id": "hub-after-save",
+        "title": "已保存的花期提醒",
+        "evidence": "lib/uhlqm_florva/uhlqm_remind_hub/uhlqm_hub_lane.dart",
+        "ready": [
+          "Florva Hub",
+          "Peony Sunday"
+        ],
+        "steps": [
+          {
+            "kind": "tap",
+            "label": "Save reminder",
+            "expect": [
+              "Florva Hub"
+            ],
+            "reveal": "up"
+          }
+        ]
+      },
+      {
+        "id": "fire-log",
+        "title": "花期活动记录",
+        "evidence": "lib/uhlqm_florva/uhlqm_fire_log/uhlqm_log_lane.dart",
+        "ready": [
+          "Fire Log"
+        ],
+        "steps": [
+          {
+            "kind": "tap",
+            "label": "Log",
+            "expect": [
+              "Fire Log"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "rule-library",
+        "title": "周期规则库",
+        "evidence": "lib/uhlqm_florva/uhlqm_rule_shelf/uhlqm_library_lane.dart",
+        "ready": [
+          "Rule Library",
+          "Recurrence presets"
+        ],
+        "steps": [
+          {
+            "kind": "tap",
+            "label": "Library",
+            "expect": [
+              "Rule Library"
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

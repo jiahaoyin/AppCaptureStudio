@@ -1,0 +1,12 @@
+{
+  "commit": "f50bafa261f032b53db16113e00ed4d329201ab3",
+  "recipe": {
+    "summary": "从 Wrap Deck 进入测量裁切工具，并查看本机工作台和包装指南。",
+    "targets": [
+      {"id":"wrap-deck","title":"包装项目清单","evidence":"lib/wim_wrap_deck/wim_wrap_deck_view.dart","ready":["Wrap Deck","My Bench","+ New Measure"]},
+      {"id":"cut-studio","title":"裁切工作台","evidence":"lib/wim_cut_studio/wim_cut_studio_view.dart","ready":["Cut Studio","Wrap nickname","Save Wrap"],"steps":[{"kind":"tap","label":"+ New Measure","expect":["Cut Studio"]}]},
+      {"id":"my-bench","title":"本机工作台统计","evidence":"lib/wim_bench/wim_bench_view.dart","ready":["Your Bench","Projects measured","Est. paper saved"],"steps":[{"kind":"back"},{"kind":"tap","label":"My Bench","expect":["Your Bench"]}]},
+      {"id":"wrap-tips","title":"包装技巧指南","evidence":"lib/wim_guide/wim_wrap_guide_view.dart","ready":["Quick wrap school","Six bitesize tips - no homework"],"steps":[{"kind":"swipe","label":"up"},{"kind":"tap","label":"Wrap Tips"}]}
+    ]
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "commit": "0ac4cb6306779950dc250935242e8eb8407fa9d3",
+  "recipe": {
+    "summary": "查看分阶段计时器、预设列表、预设编辑器和会话记录。",
+    "targets": [
+      {"id":"stage-timer","title":"分阶段烛光计时器","evidence":"lib/rzanp_candva/rzanp_stage_timer/rzanp_timer_lane.dart","ready":["Candva Stage Timer","Timer"]},
+      {"id":"preset-hub","title":"预设与设置","evidence":"lib/rzanp_candva/rzanp_preset_hub/rzanp_preset_lane.dart","ready":["Presets & Settings","Featured routines"],"steps":[{"kind":"tap","label":"Presets","expect":["Presets & Settings"]}]},
+      {"id":"new-preset-editor","title":"预设阶段编辑器","evidence":"lib/rzanp_candva/rzanp_preset_hub/rzanp_template_editor.dart","ready":["Preset name","Ordered stages"],"steps":[{"kind":"tap","label":"New preset","expect":["Ordered stages"]}]},
+      {"id":"session-log","title":"计时会话记录","evidence":"lib/rzanp_candva/rzanp_session_log/rzanp_log_lane.dart","ready":["Session Log","Completed","Incomplete"],"steps":[{"kind":"back","expect":["Presets & Settings"]},{"kind":"tap","label":"Log","expect":["Session Log"]}]}
+    ]
+  }
+}

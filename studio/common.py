@@ -26,10 +26,10 @@ def read(path):
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
-def run(args, cwd=None, timeout=45, env=None):
+def run(args, cwd=None, timeout=45, env=None, *, input=None):
     try:
         p = subprocess.run([str(a) for a in args], cwd=cwd, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, timeout=timeout, env=env,
+                           stderr=subprocess.PIPE, timeout=timeout, env=env, input=input,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except subprocess.TimeoutExpired as exc:
         raise ValueError(f"{Path(args[0]).name} 在 {timeout} 秒内未响应") from exc

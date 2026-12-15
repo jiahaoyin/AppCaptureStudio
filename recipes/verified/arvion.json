@@ -1,0 +1,12 @@
+{
+  "commit": "21ac3f5f4f84078d8b7502c3ef74763221a348d2",
+  "recipe": {
+    "summary": "从个人页进入蓝图工作室，创建本地蓝图并查看评分。",
+    "targets": [
+      {"id":"alcove-profile","title":"Alcove 个人页与蓝图入口","evidence":"lib/alcove/facade/arvalcovesanctumvjqnhkwpscreen.dart","ready":["Blueprint Lab","Create & score your architecture plans"]},
+      {"id":"blueprint-lab-empty","title":"Blueprint Lab 方案列表","evidence":"lib/blueprint/facade/arvblueprintlabscreenvjqnhkwp.dart","ready":["Blueprint Lab","Add blueprint"],"steps":[{"kind":"tap","label":"Blueprint Lab"}]},
+      {"id":"blueprint-compose","title":"新建蓝图并选材","evidence":"lib/blueprint/facade/arvblueprintcomposescreenvjqnhkwp.dart","ready":["New Blueprint","Architectural Style","Materials (up to 3)"],"steps":[{"kind":"tap","label":"Add blueprint","expect":["New Blueprint","Enter blueprint name"]},{"kind":"fill","label":"Enter blueprint name","value":"Terracotta Courtyard"},{"kind":"hide_keyboard"},{"kind":"tap","label":"Stone"}]},
+      {"id":"blueprint-verdict","title":"蓝图评分报告","evidence":"lib/blueprint/facade/arvblueprintverdictscreenvjqnhkwp.dart","ready":["Score Report","Overall Score"],"steps":[{"kind":"swipe","label":"up"},{"kind":"swipe","label":"up"},{"kind":"tap","label":"Save Blueprint","expect":["Blueprint Lab","Terracotta Courtyard"]},{"kind":"tap","label":"Terracotta Courtyard"}]}
+    ]
+  }
+}

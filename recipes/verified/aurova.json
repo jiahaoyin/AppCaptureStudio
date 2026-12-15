@@ -1,0 +1,12 @@
+{
+  "commit": "27784e0e50f0b243d92fe0d0cff717ddb2ad6195",
+  "recipe": {
+    "summary": "记录色调笔记，查看保存后的时间线，为记录添加配图并查看色调洞察。",
+    "targets": [
+      {"id":"stream-saved","title":"色调笔记时间线","evidence":"lib/mbhki_aurova/mbhki_stream_lane/mbhki_timeline_home.dart","ready":["Aurova Timeline","Soft lilac after rain."],"skip_steps_if_ready":true,"steps":[{"kind":"fill","label":"Optional tone note","value":"Soft lilac after rain."},{"kind":"hide_keyboard"},{"kind":"tap","label":"Save entry","expect":["Soft lilac after rain."]}]},
+      {"id":"entry-photo","title":"色调记录配图","evidence":"lib/mbhki_aurova/mbhki_stream_lane/mbhki_entry_detail_sheet.dart","ready":["Hue point","Replace photo"],"steps":[{"kind":"tap","label":"Soft lilac after rain.","match_index":1,"expect":["Hue point"]},{"kind":"tap_if_present","label":"Choose photo"},{"kind":"tap_if_present","label":"Replace photo"},{"kind":"tap","label":"Choose from Library"},{"kind":"pick_image","label":"$first_photo"}]},
+      {"id":"insights","title":"每周色调洞察","evidence":"lib/mbhki_aurova/mbhki_hue_insight/mbhki_insights_hub.dart","ready":["Insights","Weekly hue reflection boards"],"steps":[{"kind":"back","expect":["Aurova Timeline"]},{"kind":"tap","label":"Insights","expect":["Insights"]}]},
+      {"id":"tag-settings","title":"色调标签管理","evidence":"lib/mbhki_aurova/mbhki_tag_vault/mbhki_settings_hub.dart","ready":["Settings","Tag vault"],"steps":[{"kind":"tap","label":"Settings","expect":["Tag vault"]}]}
+    ]
+  }
+}

@@ -1,0 +1,176 @@
+{
+  "commit": "db7270ec62755fe09454ad5bbb55444fcacf3072",
+  "recipe": {
+    "summary": "先处理首启协议并回到 Home，依次展示 Corner Feed、图文详情与分享卡面板、Hush Rail Studio，最后从 Profile 新建一条带相册封面的本地 Corner Post。",
+    "setup": [],
+    "targets": [
+      {
+        "id": "corner-feed",
+        "title": "角落灵感流",
+        "evidence": "lib/feed_corner_lnled_lnled/lnled_corner_feed_view_lnled.dart",
+        "ready": [
+          "Corner Feed",
+          "Driftwash Sheets Stack"
+        ],
+        "ready_excludes": [],
+        "skip_steps_if_ready": false,
+        "steps": []
+      },
+      {
+        "id": "corner-detail",
+        "title": "角落图文详情",
+        "evidence": "lib/detail_reader_lnled_lnled/lnled_reader_detail_view_lnled.dart",
+        "ready": [
+          "Driftwash Sheets Stack",
+          "Sheets-to-Share Card"
+        ],
+        "ready_excludes": [],
+        "skip_steps_if_ready": false,
+        "steps": [
+          {
+            "kind": "tap",
+            "label": "Driftwash Sheets Stack",
+            "expect": [
+              "Driftwash Sheets Stack",
+              "Sheets-to-Share Card"
+            ],
+            "before": [
+              "Corner Feed",
+              "Driftwash Sheets Stack"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "share-card-sheet",
+        "title": "分享卡导出面板",
+        "evidence": "lib/detail_reader_lnled_lnled/lnled_reader_detail_view_lnled.dart",
+        "ready": [
+          "Save with subtle mark",
+          "Saves the card with a light Lnled watermark."
+        ],
+        "ready_excludes": [],
+        "skip_steps_if_ready": false,
+        "steps": [
+          {
+            "kind": "tap",
+            "label": "Sheets-to-Share Card",
+            "expect": [
+              "Save with subtle mark",
+              "Saves the card with a light Lnled watermark."
+            ],
+            "before": [
+              "Driftwash Sheets Stack",
+              "Sheets-to-Share Card"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "hush-rail-studio",
+        "title": "Hush Rail 情绪轨",
+        "evidence": "lib/studio_rail_lnled_lnled/lnled_hush_rail_studio_view_lnled.dart",
+        "ready": [
+          "Hush Rail Studio",
+          "Mood rail"
+        ],
+        "ready_excludes": [],
+        "skip_steps_if_ready": false,
+        "steps": [
+          {
+            "kind": "back",
+            "label": "",
+            "expect": [
+              "Driftwash Sheets Stack",
+              "Sheets-to-Share Card"
+            ]
+          },
+          {
+            "kind": "back",
+            "label": "",
+            "expect": [
+              "Corner Feed",
+              "Driftwash Sheets Stack"
+            ]
+          },
+          {
+            "kind": "tap",
+            "label": "Studio",
+            "expect": [
+              "Hush Rail Studio",
+              "Mood rail"
+            ],
+            "before": [
+              "Corner Feed",
+              "Driftwash Sheets Stack"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "compose-corner-post",
+        "title": "新建 Corner Post",
+        "evidence": "lib/compose_corner_lnled_lnled/lnled_corner_post_compose_view_lnled.dart",
+        "ready": [
+          "New Corner Post",
+          "Quiet Linen Corner",
+          "Soft layers for slow evenings"
+        ],
+        "ready_excludes": [],
+        "skip_steps_if_ready": false,
+        "steps": [
+          {
+            "kind": "tap",
+            "label": "Profile"
+          },
+          {
+            "kind": "tap",
+            "label": "New Corner Post",
+            "expect": [
+              "Add a cover photo"
+            ]
+          },
+          {
+            "kind": "tap",
+            "label": "Add a cover photo",
+            "expect": [
+              "Gallery"
+            ]
+          },
+          {
+            "kind": "tap",
+            "label": "Gallery"
+          },
+          {
+            "kind": "pick_image",
+            "label": "$first_photo"
+          },
+          {
+            "kind": "fill",
+            "label": "Title",
+            "value": "Quiet Linen Corner",
+            "expect": [
+              "Quiet Linen Corner"
+            ]
+          },
+          {
+            "kind": "fill",
+            "label": "Subtitle",
+            "value": "Soft layers for slow evenings",
+            "expect": [
+              "Soft layers for slow evenings"
+            ]
+          },
+          {
+            "kind": "hide_keyboard",
+            "label": ""
+          }
+        ]
+      }
+    ],
+    "entry_ready": [
+      "Corner Feed",
+      "Driftwash Sheets Stack"
+    ]
+  }
+}

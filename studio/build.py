@@ -12,44 +12,22 @@ from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
 from .common import DATA, child, read, run, save, sha, tool
-from .source_patches import PAWPAL_APP, PAWPAL_DEMO, REPLACEABLE_SOURCE, source_patch
+from .source_patches import PAWPAL_APP, PAWPAL_DEMO, REPLACEABLE_SOURCE, capture_source_patch, source_patch
+from . import page_size
 
 ENTRY = "lib/appcapture_studio_entry.dart"
 ADAPTER = "lib/appcapture_studio_adapter.dart"
 WRAPPER = Path(__file__).with_name("capture_entry.dart").read_text(encoding="utf-8")
 PROBE_SIGNATURE = hashlib.sha256(WRAPPER.encode()).hexdigest()
 DEFAULT_ADAPTER = "Future<void> prepareCapture() async {}\n"
-CAPTURE_FLUTTER_VERSION = "3.44.8"
-FLUTTER_BUILD_COMPATIBILITY = "fvm-android-36-v2"
+CAPTURE_FLUTTER_VERSION = "3.29.3"
+FLUTTER_BUILD_COMPATIBILITY = "flutter-3.29-16k-picker-v2"
+# Keep the paths written by older versions so interrupted builds can still be restored.
 FLUTTER_BUILD_FILES = {
     ".fvmrc", ".fvm/fvm_config.json", "android/settings.gradle", "android/settings.gradle.kts",
     "android/gradle/wrapper/gradle-wrapper.properties", "android/gradle.properties",
     "android/app/build.gradle", "android/app/build.gradle.kts", "lib/main.dart", "pubspec.yaml",
 }
-LIBRARY_SDK_GROOVY = """
-gradle.beforeProject { library ->
-    library.pluginManager.withPlugin("com.android.library") {
-        library.extensions.getByName("androidComponents").finalizeDsl({ android ->
-            if (android.compileSdkPreview == null && (android.compileSdk ?: 0) < 36) {
-                android.compileSdk = 36
-            }
-        } as org.gradle.api.Action)
-    }
-}
-"""
-LIBRARY_SDK_KOTLIN = """
-gradle.beforeProject {
-    val library = this
-    library.pluginManager.withPlugin("com.android.library") {
-        library.extensions.getByType(com.android.build.api.variant.LibraryAndroidComponentsExtension::class.java)
-            .finalizeDsl { android ->
-                if (android.compileSdkPreview == null && (android.compileSdk ?: 0) < 36) {
-                    android.compileSdk = 36
-                }
-            }
-    }
-}
-"""
 
 
 def source_info(path):
@@ -64,72 +42,50 @@ def source_info(path):
 
 
 def flutter_path():
+    from .preferences import current
+
     filename = "flutter.bat" if os.name == "nt" else "flutter"
     version = CAPTURE_FLUTTER_VERSION
-    candidates = []
-    for variable in ("FVM_CACHE_PATH", "FVM_HOME"):
-        if location := os.environ.get(variable):
-            candidates.extend((Path(location) / version, Path(location) / "versions" / version))
-    candidates.extend((Path.home() / "fvm" / "versions" / version, Path.home() / "fvm" / "default"))
-    if executable := shutil.which("flutter"):
-        candidates.append(Path(executable).parent.parent)
+    configured = os.environ.get("APPCAPTURE_FLUTTER_SDK") or current()["flutter_sdk"]
+    if configured:
+        candidates = [Path(configured).expanduser()]
+    else:
+        candidates = []
+        for variable in ("FVM_CACHE_PATH", "FVM_HOME"):
+            if location := os.environ.get(variable):
+                candidates.extend((Path(location) / version, Path(location) / "versions" / version))
+        candidates.append(Path.home() / "fvm" / "versions" / version)
+        if executable := shutil.which("flutter"):
+            candidates.append(Path(executable).parent.parent)
     for root in candidates:
         exe = root / "bin" / filename
         metadata = root / "bin/cache/flutter.version.json"
         if exe.is_file() and metadata.is_file() and read(metadata).get("frameworkVersion") == version:
             return exe.resolve()
-    raise ValueError(f"工作站需要 FVM Flutter {version}。请先执行 fvm install {version}")
-
-
-def _upgrade_version(text, pattern, minimum):
-    def replace(match):
-        version = tuple(map(int, match[2].split(".")))
-        required = tuple(map(int, minimum.split(".")))
-        return match[1] + (minimum if version < required else match[2])
-    return re.sub(pattern, replace, text)
+    if configured:
+        raise ValueError(f"已配置的 SDK 目录不是可用的 Flutter {version}：{configured}")
+    raise ValueError(f"工作站需要 Flutter {version}。请设置 APPCAPTURE_FLUTTER_SDK，或执行 fvm install {version}")
 
 
 def flutter_build_edits(workspace):
     updates = {}
-    for name in sorted(FLUTTER_BUILD_FILES):
+    for name, key in ((".fvmrc", "flutter"), (".fvm/fvm_config.json", "flutterSdkVersion")):
         path = workspace / name
         if not path.is_file():
             continue
         original = path.read_bytes()
         text = original.decode("utf-8")
-        newline = "\r\n" if "\r\n" in text else "\n"
-        if name in {".fvmrc", ".fvm/fvm_config.json"}:
-            key = "flutter" if name == ".fvmrc" else "flutterSdkVersion"
-            text = re.sub(rf'("{key}"\s*:\s*")[^"]+', lambda match: match[1] + CAPTURE_FLUTTER_VERSION, text)
-        elif name in {"android/settings.gradle", "android/settings.gradle.kts"}:
-            text = _upgrade_version(text, r"""(id\s*\(?\s*["']com\.android\.application["']\s*\)?\s+version\s*["'])(8\.\d+\.\d+)""", "8.13.2")
-            text = _upgrade_version(text, r"""(id\s*\(?\s*["']org\.jetbrains\.kotlin\.android["']\s*\)?\s+version\s*["'])([12]\.\d+\.\d+)""", "2.2.20")
-            # Flutter plugins can set their own SDK level below their AAR dependencies' requirements.
-            if "dev.flutter.flutter-plugin-loader" in text:
-                hook = LIBRARY_SDK_KOTLIN if name.endswith(".kts") else LIBRARY_SDK_GROOVY
-                text = text.rstrip("\r\n") + newline + hook.replace("\n", newline)
-        elif name.endswith("gradle-wrapper.properties"):
-            text = _upgrade_version(text, r"(gradle-)([78]\.\d+(?:\.\d+)?)(?=-(?:bin|all)\.zip)", "8.14.5")
-            text = text.replace("gradle-8.14.5-all.zip", "gradle-8.14.5-bin.zip")
-        elif name == "android/gradle.properties":
-            for key, value in {"android.builtInKotlin": "false", "android.newDsl": "false",
-                               "android.suppressUnsupportedCompileSdk": "36"}.items():
-                pattern = rf"(?m)^{re.escape(key)}=[^\r\n]*"
-                if re.search(pattern, text):
-                    text = re.sub(pattern, f"{key}={value}", text)
-                else:
-                    text = text.rstrip("\r\n") + newline + f"{key}={value}" + newline
-        elif name in {"android/app/build.gradle", "android/app/build.gradle.kts"}:
-            text = _upgrade_version(text, r"""(\bndkVersion\s*(?:=\s*)?["'])(\d+\.\d+\.\d+)""", "28.2.13676358")
-        elif name == "pubspec.yaml":
-            # google_fonts 6.3.2 fixes a const map keyed by the newer engine's FontWeight.
-            text = _upgrade_version(text, r"""(?m)^(  google_fonts:[ \t]*['"]?\^?)(6\.\d+\.\d+)(?=['"]?[ \t]*(?:\#.*)?\r?$)""", "6.3.2")
-        elif name == "lib/main.dart":
-            text = re.sub(r"(\b(?:dialogTheme|cardTheme|tabBarTheme):\s*(?:const\s+)?)(DialogTheme|CardTheme|TabBarTheme)\(", r"\1\2Data(", text)
+        text = re.sub(rf'("{key}"\s*:\s*")[^"]+', lambda match: match[1] + CAPTURE_FLUTTER_VERSION, text)
         updated = text.encode("utf-8")
         if updated != original:
             updates[name] = (original, updated)
     return updates
+
+
+def capture_picker_timeout(content):
+    """Allow the real Android picker time to visit the verified batch album in an isolated build."""
+    return re.sub(rb"(\.pick(?:Multi)?Image\([^();]{0,320}\)\s*\.timeout\(\s*const\s+Duration\(\s*seconds:\s*)(\d+)(\s*\)\s*\))",
+                  lambda m: m[1] + str(max(75, int(m[2]))).encode() + m[3], content)
 
 
 def local_pub_environment(source):
@@ -171,7 +127,13 @@ def restore(journal):
     if record.get("replacement"):
         replacements = [record["replacement"], *replacements]
     for replacement in replacements:
-        if replacement["path"] not in REPLACEABLE_SOURCE | FLUTTER_BUILD_FILES:
+        name = replacement["path"]
+        isar_source = (replacement.get("isar_16k") is True and name.startswith("lib/")
+                       and name.endswith(".dart") and ".." not in name.split("/"))
+        picker_source = replacement.get("picker_timeout") is True and name.startswith("lib/") and name.endswith(".dart")
+        startup_source = replacement.get("startup") in {"splash_route", "post_frame_gate"} and name.startswith("lib/") and name.endswith(".dart")
+        demo_source = (replacement.get("demo") == "builtin_samples" and name.startswith("lib/") and name.endswith(".dart"))
+        if name not in REPLACEABLE_SOURCE | FLUTTER_BUILD_FILES and not any((isar_source, picker_source, startup_source, demo_source)):
             raise ValueError("注入清单包含未知源码文件")
         path = child(workspace, replacement["path"])
         original = base64.b64decode(replacement["original"], validate=True)
@@ -261,17 +223,25 @@ def produce(config, bundle, report):
         version_file = flutter.parent / "cache/flutter.version.json"
         version = read(version_file) if version_file.exists() else {"version":run([flutter, "--version"]).decode()}
         adapter = config.get("adapter_text") or DEFAULT_ADAPTER
-        patch = source_patch(config)
+        patch = capture_source_patch(config, source_patch(config))
         inputs = [config["root"],config["source"],config["commit"],str(flutter),version,WRAPPER,adapter,
-                  FLUTTER_BUILD_COMPATIBILITY]
+                  FLUTTER_BUILD_COMPATIBILITY, bool(config.get("gallery"))]
         if patch:
             inputs.append(patch.signature)
         cache_key = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+        attestation = bundle / "build_attestation.json"
+        previous = read(attestation) if attestation.is_file() else {}
+        if (previous.get("build_inputs") == cache_key and apk.is_file()
+                and sha(apk) == previous.get("sha256")):
+            report("APK 构建输入一致，直接复用本批截图包")
+            return previous
+        if previous:
+            report("APK 构建输入已变更或旧产物未通过校验，检查是否需要重新打包")
         cache = DATA / "cache" / cache_key
         record = cache / "build.json"
         cached = cache / "capture.apk"
         if record.exists() and cached.exists() and sha(cached) == read(record)["sha256"] and not config.get("rebuild"):
-            report("复用已校验的截图包")
+            report("复用与当前构建输入一致的缓存截图包")
             shutil.copyfile(cached, apk)
             result = dict(read(record), cache_hit=True)
         else:
@@ -293,27 +263,49 @@ def produce(config, bundle, report):
             journal = DATA / "recovery" / (workspace.name + ".json")
             recovery = dict(workspace=workspace.name, files={k:hashlib.sha256(v).hexdigest() for k,v in files.items()})
             replacements = flutter_build_edits(workspace)
-            if patch:
-                target = child(workspace, patch.path)
+            isar_updates = page_size.isar_edits(workspace)
+            replacements.update(isar_updates)
+            for overlay in (patch, *patch.additional) if patch else ():
+                target = child(workspace, overlay.path)
                 original = target.read_bytes()
-                if original.replace(b"\r\n", b"\n") != patch.original.replace(b"\r\n", b"\n"):
-                    raise ValueError(f"截图隔离区源码与指定 Git 提交不一致：{patch.path}")
-                updated = patch.updated.replace(b"\r\n", b"\n")
+                if original.replace(b"\r\n", b"\n") != overlay.original.replace(b"\r\n", b"\n"):
+                    raise ValueError(f"截图隔离区源码与指定 Git 提交不一致：{overlay.path}")
+                updated = overlay.updated.replace(b"\r\n", b"\n")
                 if b"\r\n" in original:
                     updated = updated.replace(b"\n", b"\r\n")
-                if patch.path in replacements:
-                    raise ValueError(f"截图源码补丁与 Flutter 构建适配修改同一文件：{patch.path}")
-                replacements[patch.path] = (original, updated)
+                if (overlay.path in isar_updates and overlay.path.endswith(".dart")
+                        and isar_updates[overlay.path][1] == page_size.isar_imports(original)):
+                    updated = page_size.isar_imports(updated)
+                elif overlay.path in replacements:
+                    raise ValueError(f"截图源码补丁与 Flutter 构建适配修改同一文件：{overlay.path}")
+                replacements[overlay.path] = (original, updated)
+            picker_files = set()
+            if config.get("gallery"):
+                for candidate in (workspace / "lib").rglob("*.dart"):
+                    if candidate.is_symlink():
+                        continue
+                    name = candidate.relative_to(workspace).as_posix()
+                    original, current = replacements[name] if name in replacements else (None, candidate.read_bytes())
+                    if b"image_picker" not in current:
+                        continue
+                    adjusted = capture_picker_timeout(current)
+                    if adjusted != current:
+                        replacements[name] = (original if original is not None else current, adjusted)
+                        picker_files.add(name)
             recovery["replacements"] = [
                 dict(path=name, original=base64.b64encode(original).decode("ascii"),
-                     updated=hashlib.sha256(updated).hexdigest())
+                     updated=hashlib.sha256(updated).hexdigest(), isar_16k=name in isar_updates,
+                     picker_timeout=name in picker_files,
+                     demo=next((item.demo_strategy for item in (patch, *patch.additional) if item.path == name), "") if patch else "",
+                     startup=next((item.startup_strategy for item in (patch, *patch.additional)
+                                   if item.path == name), "") if patch else "")
                 for name, (original, updated) in replacements.items()
             ]
             save(journal, recovery)
             try:
                 if patch:
                     report(f"正在启用 {config['name']} 截图专用启动")
-                report(f"正在使用 FVM Flutter {CAPTURE_FLUTTER_VERSION} 适配隔离构建环境")
+                report(f"正在使用 Flutter {CAPTURE_FLUTTER_VERSION} 构建隔离快照")
                 for name, (_, content) in replacements.items():
                     write_source(child(workspace, name), content)
                 for name, content in files.items():
@@ -322,14 +314,17 @@ def produce(config, bundle, report):
                 log = bundle.parent / "build.log"
                 with log.open("ab") as stream:
                     log_offset = stream.tell()
-                    stream.write(f"\n--- Flutter Debug APK · {config['commit'][:12]} ---\n".encode("utf-8"))
+                    stream.write(f"\n--- Flutter {CAPTURE_FLUTTER_VERSION} Debug APK · {config['commit'][:12]} ---\n".encode("utf-8"))
                     stream.flush()
                     env = local_pub_environment(config["source"])
                     options = dict(cwd=workspace, stdout=stream, stderr=subprocess.STDOUT, env=env,
                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                     args = [str(flutter), "build", "apk", "--debug", "--target", ENTRY]
                     if patch:
-                        args.append(f"--dart-define={patch.dart_define}")
+                        flags = {item.dart_define for item in (patch, *patch.additional) if item.dart_define}
+                        if any(item.startup_strategy for item in (patch, *patch.additional)):
+                            flags.add("APPCAPTURE_STARTUP=true")
+                        args.extend(f"--dart-define={flag}" for flag in sorted(flags))
                     if env.get("PUB_CACHE"):
                         report("正在读取本机 Flutter 依赖缓存")
                         cached_deps = subprocess.run([str(flutter), "pub", "get", "--offline"], timeout=180, **options)
@@ -342,6 +337,8 @@ def produce(config, bundle, report):
                 if proc.returncode:
                     raise ValueError("Flutter 构建失败\n" + build_failure(log, log_offset))
                 built = workspace / "build/app/outputs/flutter-apk/app-debug.apk"
+                report("正在校验 16 KB APK 和原生库对齐")
+                alignment = page_size.verify(built)
                 metadata = identify(built)
                 if not metadata["debug"]:
                     raise ValueError("APK 未标记 debuggable，停止移交")
@@ -353,9 +350,15 @@ def produce(config, bundle, report):
                     restore(journal)
             result = dict(mode="source", commit=config["commit"], sha256=sha(apk), restored=True, probe=1,
                           workspace=str(workspace), flutter=version, cache_hit=False,
-                          probe_signature=PROBE_SIGNATURE, **metadata)
+                          build_inputs=cache_key,
+                          probe_signature=PROBE_SIGNATURE, build_compatibility=FLUTTER_BUILD_COMPATIBILITY,
+                          page_size=alignment, **metadata)
             if patch:
                 result["capture_source_patch"] = patch.signature
+                result["startup_overlays"] = [{"path": item.path, "strategy": item.startup_strategy}
+                                              for item in (patch, *patch.additional) if item.startup_strategy]
+                result["demo_overlays"] = [{"path": item.path, "strategy": item.demo_strategy}
+                                           for item in (patch, *patch.additional) if item.demo_strategy]
             cache.mkdir(parents=True, exist_ok=True)
             tmp = cache / "capture.tmp"
             shutil.copyfile(apk, tmp)

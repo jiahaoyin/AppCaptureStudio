@@ -1,0 +1,55 @@
+{
+  "commit": "fbb6a691ed3c4fe402ea5326eff05589f2a32525",
+  "recipe": {
+    "summary": "展示工艺伙伴画廊、角色档案与对话界面，再查看工作台及新建项目表单。",
+    "targets": [
+      {
+        "id": "companion-gallery",
+        "title": "工艺伙伴画廊",
+        "evidence": "lib/atelier/crv_atelierpxwm_gallery.dart",
+        "ready": ["Carvio", "AI Craft Companions", "Margot Lindell"]
+      },
+      {
+        "id": "margot-profile",
+        "title": "陶艺伙伴档案",
+        "evidence": "lib/artisan/crv_artisanpjxl_showcase.dart",
+        "ready": ["Margot Lindell", "Ceramic Sculptor"],
+        "steps": [
+          {"kind": "tap", "label": "Margot Lindell", "expect": ["Ceramic Sculptor"]}
+        ]
+      },
+      {
+        "id": "chat-chamber",
+        "title": "角色对话界面",
+        "evidence": "lib/parlor/crv_parlorzmkw_chamber.dart",
+        "ready": ["Margot Lindell", "Say something..."],
+        "steps": [
+          {"kind": "swipe", "label": "up", "expect": ["Start Chat"]},
+          {"kind": "tap", "label": "Start Chat", "expect": ["Say something..."]}
+        ]
+      },
+      {
+        "id": "craft-bench",
+        "title": "手作项目工作台",
+        "evidence": "lib/workbench/crv_workbenchvjnk_forge.dart",
+        "ready": ["Craft Bench", "New"],
+        "steps": [
+          {"kind": "back"},
+          {"kind": "back", "expect": ["AI Craft Companions"]},
+          {"kind": "tap", "label": "Bench", "expect": ["Craft Bench"]}
+        ]
+      },
+      {
+        "id": "new-project",
+        "title": "新建手作项目表单",
+        "evidence": "lib/workbench/crv_blueprintxhkw_scribe.dart",
+        "ready": ["New Project", "Project Name", "Craft Category"],
+        "steps": [
+          {"kind": "tap", "label": "New", "expect": ["New Project", "Enter project name"]},
+          {"kind": "fill", "label": "Enter project name", "value": "Willow Garden Tray"},
+          {"kind": "hide_keyboard"}
+        ]
+      }
+    ]
+  }
+}

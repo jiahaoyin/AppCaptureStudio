@@ -36,6 +36,13 @@ def place(device, file, job):
         raise ValueError('不支持的相册文件名')
     digest=sha(file); album='ACS-'+hashlib.sha256((job+file.name+digest).encode()).hexdigest()[:14]
     basename=album+'-'+file.name; directory='/sdcard/Pictures/'+album; remote=directory+'/'+basename
+    query="content query --uri content://media/external/images/media --projection _id --where \"_display_name='"+basename+"'\""
+    asset = dict(album=album,name=basename,sha256=digest,device_path=remote)
+    existing = device.adb(
+        "shell", f"if [ -f {remote} ]; then sha256sum {remote} && {query}; fi || true", timeout=8
+    ).decode(errors="replace")
+    if existing.startswith(digest + " ") and re.search(r"\b_id=\d+", existing):
+        return asset
     # Android can report boot complete before FUSE permits writes to shared Pictures.
     end=time.monotonic()+55
     while True:
@@ -50,11 +57,10 @@ def place(device, file, job):
     if device.adb('shell','sha256sum',remote).decode().split()[0]!=digest:raise ValueError('设备相册原图哈希校验失败')
     device.adb('shell','am','broadcast','-a','android.intent.action.MEDIA_SCANNER_SCAN_FILE','-d','file://'+remote)
     # Restrict the query to our unique file, independent of other images in Recents.
-    query="content query --uri content://media/external/images/media --projection _id --where \"_display_name='"+basename+"'\""
     end=time.monotonic()+20
     while time.monotonic()<end:
         if re.search(rb'\b_id=\d+',device.adb('shell',query)):
-            return dict(album=album,name=basename,sha256=digest,device_path=remote)
+            return asset
         time.sleep(.5)
     raise ValueError('文件已传入设备，但系统相册尚未索引 '+basename)
 
@@ -102,10 +108,11 @@ def _bounds(node):
 
 def _album_thumbnail(nodes, album):
     back = next((bounds for node in nodes
-                 if node.get("content-desc", "").casefold() in {"back", "navigate up", "返回"}
+                 if (node.get("content-desc", "").casefold() in {"back", "navigate up", "返回"}
+                     or node.get("resource-id", "").rsplit("/", 1)[-1] == "coui_toolbar_back_view")
                  and (bounds := _bounds(node))), None)
     header = next((bounds for node in nodes
-                   if node.get("text", "").casefold() == album.casefold()
+                   if album.casefold() in {node.get(field, "").strip().casefold() for field in ("text","content-desc")}
                    and (bounds := _bounds(node))), None)
     if not header or not back or header[1] >= back[3] or header[3] <= back[1]:
         return None

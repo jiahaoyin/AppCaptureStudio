@@ -150,6 +150,8 @@ class WorkstationTests(unittest.TestCase):
 
     def test_invalid_duplicate_target(self):
         targets = [dict(id=f"v{i}",title="same") for i in range(4)]
+        self.assertEqual(len(Recipe(targets=targets).targets), 4)
+        targets[1]["id"] = targets[0]["id"]
         with self.assertRaises(ValueError):
             Recipe(targets=targets)
 
@@ -193,6 +195,21 @@ class WorkstationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 flow.deliver("job",chosen)
 
+    def test_review_rejection_and_retake_exclude_old_candidates(self):
+        base, names = self.review()
+        self.assertEqual(flow.review_screenshots("job", "reject", "重拍首页", expected_event=None), "rejected")
+        with self.assertRaises(ValueError):
+            flow.deliver("job", names)
+        self.assertEqual(len(flow.archived_candidates(base)), 4)
+        with self.assertRaisesRegex(ValueError, "任务状态已更新"):
+            flow.review_screenshots("job", "retake", expected_event=None)
+        event = flow.job_events("job")[-1]["seq"]
+        self.assertEqual(flow.review_screenshots("job", "retake", expected_event=event), "queued")
+        config = json.loads(flow.get("job")["config"])
+        revision = config["screenshot_review"]["revision"]
+        self.assertEqual(flow.review_candidates(base, "attention", revision), [])
+        self.assertTrue(all((base / "raw" / name).is_file() for name in names))
+
     def test_interrupted_run_becomes_actionable(self):
         self.review()
         flow.mark("job","running","")
@@ -208,3 +225,22 @@ class WorkstationTests(unittest.TestCase):
         journal = flow.job_events("job")
         self.assertEqual([(row["stage"],row["message"]) for row in journal],
                          [("build","正在构建"),("build","构建失败")])
+
+    def test_list_activity_tracks_latest_event_and_legacy_creation_time(self):
+        with flow.db() as c:
+            c.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?)",
+                      ("older", "project", "App", "running", "", "2026-12-01T00:00:00+00:00", "{}", "auto", "test"))
+            c.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?)",
+                      ("legacy", "project", "App", "delivered", "", "2026-12-02T00:00:00+00:00", "{}", "auto", "test"))
+        with patch.object(flow, "now", return_value="2026-12-10T00:00:00+00:00"):
+            flow.mark("older", "running", "正在截图", "capture")
+        jobs = {job["id"]: job for job in server.state()["jobs"]}
+        self.assertEqual(jobs["legacy"]["updated_at"], jobs["legacy"]["created"])
+        self.assertIsNone(jobs["legacy"]["event_seq"])
+        self.assertEqual(jobs["older"]["updated_at"], "2026-12-10T00:00:00+00:00")
+        self.assertGreater(jobs["older"]["updated_at"], jobs["legacy"]["updated_at"])
+        with patch.object(flow, "now", return_value="2026-12-10T00:00:10+00:00"):
+            flow.mark("older", "review", "截图已完成", "review")
+        updated = next(job for job in server.state()["jobs"] if job["id"] == "older")
+        self.assertEqual(updated["updated_at"], "2026-12-10T00:00:10+00:00")
+        self.assertGreater(updated["event_seq"], jobs["older"]["event_seq"])
