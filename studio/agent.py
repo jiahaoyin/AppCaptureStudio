@@ -86,27 +86,57 @@ def production_event(conn, project, job, stage, state, note):
         _insert(conn, project, job, "", "status", note, "")
 
 
-def events(project, *, after=0, before=0):
+def events(project, *, after=0, before=0, surface="all", turn=""):
     from .workflow import db
 
+    manual = "EXISTS (SELECT 1 FROM agent_turns AS t WHERE t.project=agent_events.project AND t.id=agent_events.turn)"
+    filters = {
+        "all": "1=1",
+        "chat": f"{manual} AND kind IN ('user','assistant','delta','error','phase')",
+        "activity": f"NOT {manual}",
+        "trace": f"{manual} AND turn=:turn AND kind NOT IN ('user','assistant','delta','phase')",
+    }
+    predicate = filters.get(surface)
+    if predicate is None:
+        raise ValueError("未知对话记录分类")
     with db() as conn:
         row = conn.execute("SELECT config FROM projects WHERE id=?", (project,)).fetchone()
         if not row:
             return None
         columns = """id,job,turn,kind,title,at,
-                     CASE WHEN kind IN ('request','response','tool') THEN '' ELSE content END AS content"""
+                     CASE WHEN kind IN ('request','response','tool') THEN '' ELSE content END AS content,
+                     CASE WHEN kind='user' THEN COALESCE((SELECT guidance FROM agent_turns AS t
+                        WHERE t.project=agent_events.project AND t.id=agent_events.turn),0) ELSE 0 END AS guidance"""
+        page = {"project": project, "after": after, "before": before, "turn": turn}
         if after:
             rows = conn.execute(f"""
-                SELECT {columns} FROM agent_events WHERE project=? AND id>? ORDER BY id LIMIT 41
-            """, (project, after)).fetchall()
+                SELECT {columns} FROM agent_events
+                WHERE project=:project AND id>:after AND ({predicate})
+                ORDER BY id LIMIT 41
+            """, page).fetchall()
             items = rows[:40]
         else:
+            latest = columns
+            if surface == "chat":
+                # During a reload a long reply can already have dozens of deltas.
+                # Reconstruct the in-flight bubble without spending a page on fragments.
+                latest = columns.replace("ELSE content END AS content", """WHEN kind='delta' THEN (
+                    SELECT group_concat(part, '') FROM (
+                       SELECT previous.content AS part FROM agent_events AS previous
+                       WHERE previous.project=agent_events.project AND previous.turn=agent_events.turn
+                         AND previous.kind='delta' AND previous.id<=agent_events.id ORDER BY previous.id
+                    )
+                ) ELSE content END AS content""")
+                predicate += """ AND (kind<>'delta' OR id=(
+                    SELECT max(previous.id) FROM agent_events AS previous WHERE previous.project=agent_events.project
+                    AND previous.turn=agent_events.turn AND previous.kind='delta'))"""
             rows = conn.execute(f"""
-                SELECT {columns} FROM agent_events WHERE project=? AND (?=0 OR id<?)
+                SELECT {latest} FROM agent_events
+                WHERE project=:project AND (:before=0 OR id<:before) AND ({predicate})
                   AND (kind<>'delta' OR EXISTS (
                     SELECT 1 FROM agent_turns WHERE id=agent_events.turn AND state='running'
                   )) ORDER BY id DESC LIMIT 41
-            """, (project, before, before)).fetchall()
+            """, page).fetchall()
             items = reversed(rows[:40])
         pending = conn.execute(
             "SELECT count(*) FROM agent_turns WHERE project=? AND state IN ('queued','running')", (project,)

@@ -1687,3 +1687,66 @@ button[hidden],
 .review-panel[inert] {
   opacity: .68;
 }
+
+/* Human messages, optional reply details and production history are separate. */
+.agent-panel [hidden] { display: none !important; }
+.agent-surfaces {
+  display: flex; gap: var(--sp-2); border-bottom: 1px solid var(--border);
+}
+.agent-surfaces button {
+  min-height: 2.5rem; border: 0; border-bottom: 2px solid transparent;
+  border-radius: 0; background: transparent; color: var(--fg-muted);
+}
+.agent-surfaces button[aria-selected="true"] {
+  color: var(--fg); border-bottom-color: var(--brand); font-weight: 650;
+}
+.agent-surface { display: grid; gap: var(--sp-2); min-width: 0; }
+.agent-surface > button { justify-self: start; }
+.agent-thread-status { margin: 0; }
+.agent-thread-status:empty, #agent-activity-status:empty { display: none; }
+.agent-chat-empty { color: var(--fg-muted); text-align: center; }
+.agent-chat-empty:not([hidden]) + .agent-events { min-height: 2.5rem; }
+.agent-guidance-note {
+  display: block; text-align: right; color: var(--fg-muted); font-size: var(--fs-sm);
+}
+.agent-reply-trace {
+  width: min(100%, 50rem); color: var(--fg-muted); justify-self: start;
+}
+.agent-reply-trace > summary { cursor: pointer; padding: .35rem .55rem; }
+.agent-reply-trace > ol, .agent-activity-events, .agent-activity-body > ol {
+  margin: 0; padding: 0; display: grid; gap: var(--sp-2); list-style: none;
+}
+.agent-record {
+  min-width: 0; border: 1px solid var(--border); border-radius: var(--r-md);
+  padding: var(--sp-2) var(--sp-3); overflow-wrap: anywhere;
+}
+.agent-record .agent-event-head { align-items: start; }
+.agent-record summary { cursor: pointer; }
+.agent-activity-header, .agent-composer-actions {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: var(--sp-2); min-width: 0;
+}
+.agent-activity-header p, #agent-form .hint { margin: 0; }
+.agent-activity-events > li > details {
+  border: 1px solid var(--border); border-radius: var(--r-md);
+}
+.agent-activity-events > li > details > summary {
+  cursor: pointer; display: flex; justify-content: space-between; align-items: start;
+  gap: var(--sp-2); padding: var(--sp-3); overflow-wrap: anywhere;
+}
+.agent-activity-events > li > details > summary span { display: grid; min-width: 0; }
+.agent-activity-events > li > details > summary small, .agent-activity-events time { color: var(--fg-muted); }
+.agent-activity-body { display: grid; gap: var(--sp-2); padding: 0 var(--sp-3) var(--sp-3); }
+.agent-activity-body > a { justify-self: start; }
+#agent-form {
+  display: grid; gap: var(--sp-2); border: 1px solid var(--border);
+  border-radius: var(--r-md); padding: var(--sp-3);
+}
+#agent-form textarea { width: 100%; min-height: 3.4rem; max-height: 11rem; resize: vertical; }
+.agent-composer-actions > div { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+@media (max-width: 520px) {
+  .agent-projects { display: flex; flex-wrap: wrap; max-height: 6rem; }
+  .agent-event-head { flex-wrap: wrap; }
+  .agent-activity-events > li > details > summary { flex-wrap: wrap; }
+  .agent-composer-actions > div { margin-inline-start: auto; }
+}

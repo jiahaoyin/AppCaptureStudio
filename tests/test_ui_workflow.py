@@ -274,3 +274,110 @@ class CaptureUITest(unittest.TestCase):
         expect(page.locator(".page-head .tag")).to_have_text("排队中")
         self.assertEqual(self.posts[-1][1]["decision"], "retake")
         self.assertEqual(self.posts[-1][1]["expected_event"], 7)
+
+    def agent_fixture(self):
+        self.agent_queries = []
+        self.agent_posts = []
+        self.agent_fail_first = False
+        self.page.add_init_script("""window.agentStreams = [];
+          window.EventSource = class extends EventTarget {
+            constructor(url) { super(); this.url = url; window.agentStreams.push(this); queueMicrotask(() => this.onopen?.()); }
+            close() { this.closed = true; }
+            event(type, data) {
+              const event = new MessageEvent(type, {data: JSON.stringify(data)});
+              if (type === 'message') this.onmessage?.(event); else this.dispatchEvent(event);
+            }
+          };
+          if (!crypto.randomUUID) Object.defineProperty(crypto,'randomUUID',{value: () => 'fixture-request-0001'});
+        """)
+        self.page.route("**/api/state", lambda route: route.fulfill(json=dict(jobs=[], projects=[
+            dict(id="a", name="应用 A", fusion_id="rec-a"), dict(id="b", name="应用 B", fusion_id="rec-b"),
+        ])))
+
+        def record(id, kind, title="", content="", turn="t1", job="", **extra):
+            return dict(id=id, kind=kind, title=title, content=content, turn=turn, job=job,
+                        at="2026-12-16T07:00:00+00:00", **extra)
+
+        def endpoint(route):
+            request = route.request
+            url = urlsplit(request.url)
+            if request.method == "POST":
+                self.agent_posts.append(request.post_data_json)
+                if self.agent_fail_first and len(self.agent_posts) == 1:
+                    return route.fulfill(status=400, json={"detail": "模拟发送失败"})
+                return route.fulfill(json={"turn": "new-turn"})
+            if "/events/" in url.path:
+                return route.fulfill(json={"content": '{"actual":"request"}'})
+            from urllib.parse import parse_qs
+            query = parse_qs(url.query)
+            surface = query.get("surface", ["all"])[0]
+            self.agent_queries.append(surface)
+            if surface == "activity":
+                events = [record(10, "status", "开始构建", turn="", job="capture1"),
+                          record(11, "status", "生成候选", turn="", job="capture1")]
+            elif surface == "trace":
+                events = [record(3, "request", "模型读取源码")]
+            elif url.path.endswith("/a"):
+                events = [record(1, "user", content="想核对样例", guidance=1),
+                          record(5, "assistant", content="这是我的答复")]
+            else:
+                events = []
+            return route.fulfill(json=dict(events=events, more=False, pending=0, can_send=True, skills=[], tools=[]))
+
+        self.page.route("**/api/agent/**", endpoint)
+        self.page.goto(BASE + "#agent/a")
+
+    def test_agent_keeps_chat_trace_and_production_visibly_separate(self):
+        self.agent_fixture()
+        expect(self.page.get_by_text("这是我的答复")).to_be_visible()
+        expect(self.page.get_by_text("已作为生产要求")).to_be_visible()
+        self.assertEqual(self.agent_queries, ["chat"])
+        self.page.get_by_text("本轮处理详情").click()
+        expect(self.page.get_by_text("模型读取源码")).to_be_visible()
+        expect(self.page.get_by_text("开始构建")).to_have_count(0)
+        self.page.get_by_role("tab", name="任务记录").click()
+        expect(self.page.get_by_text("这是我的答复")).to_be_hidden()
+        self.page.get_by_text("任务 capture1").click()
+        expect(self.page.get_by_text("开始构建")).to_be_visible()
+        self.assertEqual(self.page.locator(".agent-activity-events > li").count(), 1)
+        self.page.evaluate("""() => window.agentStreams.at(-1).event('message',
+          {id:12,job:'capture1',turn:'',kind:'status',title:'实拍完成',at:'2026-12-16T07:01:00+00:00',content:''})""")
+        expect(self.page.get_by_text("实拍完成", exact=True)).to_have_count(2)
+        expect(self.page.get_by_text("开始构建")).to_be_visible()
+        self.page.get_by_role("tab", name="任务记录").press("ArrowLeft")
+        self.assertTrue(self.page.evaluate("window.agentStreams.at(-1).closed"))
+        expect(self.page.get_by_text("这是我的答复")).to_be_visible()
+        self.page.set_viewport_size({"width": 390, "height": 820})
+        self.assertLessEqual(self.page.locator("#agent-panel").evaluate("(x) => x.scrollWidth - x.clientWidth"), 1)
+
+    def test_agent_preserves_draft_and_retry_identity_then_finishes_stream(self):
+        self.agent_fail_first = True
+        self.agent_fixture()
+        self.agent_fail_first = True
+        field = self.page.get_by_role("textbox", name="给截图智能体发消息")
+        field.fill("这个草稿不能丢")
+        self.page.get_by_role("link", name="应用 B").click()
+        expect(field).to_have_value("")
+        self.page.get_by_role("link", name="应用 A").click()
+        expect(field).to_have_value("这个草稿不能丢")
+        self.page.get_by_role("checkbox", name="作为后续生产要求").check()
+        self.page.get_by_role("button", name="发送", exact=True).click()
+        expect(self.page.get_by_text("模拟发送失败")).to_be_visible()
+        expect(field).to_have_value("这个草稿不能丢")
+        self.page.get_by_role("link", name="应用 B").click()
+        self.page.get_by_role("link", name="应用 A").click()
+        self.page.get_by_role("button", name="重试发送").click()
+        expect(field).to_have_value("")
+        self.assertEqual(self.agent_posts[0], self.agent_posts[1])
+        self.assertTrue(self.agent_posts[1]["guidance"])
+        self.page.evaluate("""() => {
+          const stream = window.agentStreams.at(-1);
+          const fields = {turn:'new-turn', at:'2026-12-16T07:00:00+00:00'};
+          stream.event('message', {...fields,id:6,kind:'delta',content:'流式'});
+          stream.event('message', {...fields,id:7,kind:'delta',content:'片段'});
+        }""")
+        expect(self.page.get_by_text("流式片段")).to_be_visible()
+        self.page.evaluate("""() => window.agentStreams.at(-1).event('message',
+          {turn:'new-turn', at:'2026-12-16T07:00:00+00:00',id:8,kind:'assistant',content:'完整回复'})""")
+        expect(self.page.get_by_text("完整回复", exact=True)).to_have_count(1)
+        expect(self.page.get_by_text("流式片段")).to_have_count(0)

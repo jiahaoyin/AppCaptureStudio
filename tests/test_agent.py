@@ -66,3 +66,31 @@ class ApplicationConversationTests(TestCase):
         self.assertEqual(agent.production_context("app-a", "abc", job="other")["previous_validated_summaries"],
                          ["工具演示"])
         self.assertEqual(agent.production_context("app-a", "different")["previous_validated_summaries"], [])
+
+    def test_surfaces_filter_before_pagination_and_keep_guidance_label(self):
+        turn = agent.submit("app-a", "以后使用原图", True, "separate-test")
+        for i in range(55):
+            agent.record("app-a", "capture-1", "auto-not-a-chat-turn", "status", f"自动生产 {i}")
+        trace = agent.record("app-a", "capture-1", turn, "request", "模型请求", "instrumentation")
+        agent.record("app-a", "", turn, "assistant", "回复", "明白")
+        chat = agent.events("app-a", surface="chat")
+        self.assertEqual([x["kind"] for x in chat["events"]], ["user", "assistant"])
+        self.assertTrue(chat["events"][0]["guidance"])
+        self.assertFalse(chat["more"])
+        activity = agent.events("app-a", surface="activity")
+        self.assertEqual(len(activity["events"]), 40)
+        self.assertTrue(activity["more"])
+        self.assertEqual([x["id"] for x in agent.events("app-a", surface="trace", turn=turn)["events"]], [trace])
+        self.assertEqual(agent.events("app-b", surface="trace", turn=turn)["events"], [])
+
+    def test_reloaded_live_reply_preserves_early_fragments_and_cursor(self):
+        turn = agent.submit("app-a", "问一个问题", False, "streaming-test")
+        with workflow.db() as conn:
+            conn.execute("UPDATE agent_turns SET state='running' WHERE id=?", (turn,))
+        for n in range(60):
+            agent.record("app-a", "", turn, "delta", "回复", str(n) + ",")
+        page = agent.events("app-a", surface="chat")
+        self.assertEqual([x["kind"] for x in page["events"]], ["user", "delta"])
+        self.assertEqual(page["events"][1]["content"], "".join(str(n) + "," for n in range(60)))
+        tail = agent.record("app-a", "", turn, "delta", "回复", "尾")
+        self.assertEqual([x["id"] for x in agent.events("app-a", after=page["events"][1]["id"], surface="chat")["events"]], [tail])

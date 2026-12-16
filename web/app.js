@@ -1152,99 +1152,236 @@ async function renderRoute(poll, navigating) {
 }
 let overviewJob = null;
 let agentView;
+const agentDrafts = new Map();
+const agentPendingRequests = new Map();
 const agentEndpoint = (project) => "/api/agent/" + encodeURIComponent(project);
 function setAgentReply(element, text, markdown) {
   if (markdown && window.renderAgentMarkdown) window.renderAgentMarkdown(element, text);
   else element.textContent = text;
 }
+function agentURL(panel, surface, query = {}) {
+  return agentEndpoint(panel.dataset.project) + "?" + new URLSearchParams({ surface, ...query });
+}
+function showAgentStatus(panel, view) {
+  const status = panel.querySelector("#agent-status");
+  const send = panel.querySelector("#agent-send");
+  send.disabled = view.sending || view.pending || !panel.querySelector("#agent-input").value.trim();
+  panel.querySelector("#agent-resend").hidden = !view.retry;
+  panel.querySelector("#agent-resend").disabled = view.pending || view.sending;
+  status.textContent = view.error || (view.sending ? "正在发送…" : view.pending ? (view.phase || "正在处理你的消息") + "…"
+    : view.reconnecting ? "连接中断，正在重连…" : "");
+}
 
-function showAgentEvents(panel, events, prepend = false) {
-  const list = panel.querySelector(".agent-events");
-  const wasAtEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 24;
+function agentRecord(panel, item) {
+  const row = document.createElement("li");
+  row.className = "agent-record";
+  const expandable = ["request", "response", "tool"].includes(item.kind);
+  row.innerHTML = `<div class="agent-event-head"><strong>${esc(item.title)}</strong><time datetime="${esc(item.at)}">${esc(jobTime(item.at))}</time></div>
+    ${item.content ? `<div class="agent-text">${esc(item.content)}</div>` : ""}
+    ${expandable ? '<details><summary>查看原始记录</summary><pre class="agent-payload">正在读取…</pre></details>' : ""}`;
+  const disclosure = row.querySelector("details");
+  disclosure?.addEventListener("toggle", async () => {
+    if (!disclosure.open || disclosure.dataset.loaded || disclosure.dataset.loading) return;
+    disclosure.dataset.loading = "1";
+    const target = disclosure.querySelector("pre");
+    try {
+      const response = await api(`${agentEndpoint(panel.dataset.project)}/events/${item.id}`);
+      try { target.textContent = JSON.stringify(JSON.parse(response.content), null, 2); }
+      catch { target.textContent = response.content; }
+      disclosure.dataset.loaded = "1";
+    } catch (ex) { target.textContent = ex.message; }
+    finally { delete disclosure.dataset.loading; }
+  });
+  return row;
+}
+function attachAgentTrace(panel, row, turn) {
+  if (!turn || row.querySelector(".agent-reply-trace")) return;
+  const disclosure = document.createElement("details");
+  disclosure.className = "agent-reply-trace";
+  disclosure.innerHTML = '<summary>本轮处理详情</summary><p class="hint"></p><ol></ol><button type="button" class="quiet" hidden>加载更早的步骤</button>';
+  row.append(disclosure);
+  let first = 0, loaded = false, loading = false;
+  const status = disclosure.querySelector("p"), entries = disclosure.querySelector("ol"), older = disclosure.querySelector("button");
+  const read = async () => {
+    if (loading) return;
+    loading = true; older.disabled = true; status.textContent = "正在读取…";
+    try {
+      const page = await api(agentURL(panel, "trace", { turn, ...(first ? { before: first } : {}) }));
+      if (!panel.isConnected) return;
+      entries.prepend(...page.events.map((item) => agentRecord(panel, item)));
+      first = page.events[0]?.id || first;
+      older.hidden = !page.more;
+      status.textContent = entries.children.length ? "" : "这轮没有额外处理记录。";
+      loaded = true;
+    } catch (ex) { status.textContent = ex.message; }
+    finally { loading = false; older.disabled = false; }
+  };
+  disclosure.addEventListener("toggle", () => { if (disclosure.open && !loaded) read(); });
+  older.onclick = read;
+}
+
+function showAgentEvents(panel, view, events, prepend = false) {
+  const list = panel.querySelector(".agent-events"), latest = panel.querySelector("#agent-latest");
+  const atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 30;
   const height = list.scrollHeight;
+  let unread = false;
   for (const item of prepend ? [...events].reverse() : events) {
+    if (view.seen.has(item.id)) continue;
+    view.seen.add(item.id);
     if (item.kind === "phase") {
-      if (!prepend) {
-        panel.dataset.agentPhase = item.title;
-        const status = panel.querySelector("#agent-status");
-        if (status) status.textContent = item.title + "…";
-      }
+      if (!prepend && !view.completed.has(item.turn)) view.phase = item.title;
       continue;
     }
-    const row = document.createElement("li");
-    row.className = "agent-event agent-" + item.kind;
-    if (["user", "assistant", "delta"].includes(item.kind)) {
-      if (!prepend && item.kind === "assistant") panel.dataset.agentPhase = "";
-      const bubble = item.kind === "user" ? null : list.querySelector(`[data-reply="${CSS.escape(item.turn)}"]`);
-      if (bubble) {
-        const message = bubble.querySelector("loquix-message-item");
-        const body = bubble.querySelector(".agent-message-body");
-        if (item.kind === "delta") {
-          if (message.getAttribute("status") === "streaming") body.textContent += item.content;
-        } else {
-          setAgentReply(body, item.content, true);
-          body.parentElement.removeAttribute("streaming");
-          message.setAttribute("status", "complete");
-        }
-        continue;
-      }
-      const user = item.kind === "user";
-      const streaming = item.kind === "delta";
-      if (!user) row.dataset.reply = item.turn;
+    if (!["user", "assistant", "delta", "error"].includes(item.kind)) continue;
+    const terminal = item.kind === "assistant" || item.kind === "error";
+    if (terminal) {
+      view.completed.add(item.turn);
+      if (!prepend) { view.phase = ""; view.pending = false; }
+    }
+    const user = item.kind === "user";
+    let row = user ? null : view.replies.get(item.turn);
+    const streaming = item.kind === "delta";
+    if (!row) {
+      row = document.createElement("li");
+      row.className = "agent-event agent-" + (user ? "user" : "assistant");
       row.innerHTML = `<loquix-message-item sender="${user ? "user" : "assistant"}"
-          status="${streaming ? "streaming" : "complete"}"
-          model="${user ? "你" : "截图智能体"}" timestamp="${esc(jobTime(item.at))}">
-        <loquix-message-content${streaming ? ' streaming streaming-cursor="caret"' : ""}><div class="agent-message-body"></div></loquix-message-content>
-        </loquix-message-item>`;
-      setAgentReply(row.querySelector(".agent-message-body"), item.content, item.kind === "assistant");
+        status="${streaming ? "streaming" : "complete"}" model="${user ? "你" : "截图智能体"}"
+        timestamp="${esc(jobTime(item.at))}"><loquix-message-content${streaming ? ' streaming streaming-cursor="caret"' : ""}>
+        <div class="agent-message-body"></div></loquix-message-content></loquix-message-item>`;
+      if (user && item.guidance) row.insertAdjacentHTML("beforeend", '<small class="agent-guidance-note">已作为生产要求</small>');
+      if (!user) view.replies.set(item.turn, row);
       if (prepend) list.prepend(row); else list.append(row);
-      continue;
     }
-    if (item.kind === "tool") {
-      row.innerHTML = `<loquix-tool-call status="success" name="${esc(item.title)}"></loquix-tool-call>`;
+    const bubble = row.querySelector("loquix-message-item"), body = row.querySelector(".agent-message-body");
+    if (!streaming || bubble.getAttribute("status") === "streaming") {
+      const message = item.kind === "error" ? (item.content || item.title || "本轮处理失败。") : item.content;
+      setAgentReply(body, streaming ? (prepend ? message + body.textContent : body.textContent + message) : message, item.kind === "assistant");
     }
-    if (item.kind === "error" && item.turn) {
-      if (!prepend && !item.job) panel.dataset.agentPhase = "";
-      const reply = list.querySelector(`[data-reply="${CSS.escape(item.turn)}"] loquix-message-item`);
-      reply?.setAttribute("status", "error");
-      reply?.querySelector("loquix-message-content")?.removeAttribute("streaming");
+    if (terminal) {
+      body.parentElement.removeAttribute("streaming");
+      bubble.setAttribute("status", item.kind === "error" ? "error" : "complete");
+      attachAgentTrace(panel, row, item.turn);
     }
-    row.insertAdjacentHTML("beforeend", `${item.kind === "tool" ? "" : `<div class="agent-event-head"><strong>${esc(item.title)}</strong><time datetime="${esc(item.at)}">${esc(jobTime(item.at))}</time></div>`}
-      ${item.job ? `<a class="record-link" href="#jobs/${esc(item.job)}">查看本次任务</a>` : ""}
-      ${item.job && (item.kind === "incident" || item.title === "已附加失败截图") ? `<details><summary>失败截图</summary><img class="agent-frame" loading="lazy" src="${agentEndpoint(panel.dataset.project)}/jobs/${encodeURIComponent(item.job)}/frame" alt="设备失败时的画面"></details>` : ""}
-      ${item.content ? `<div class="agent-text">${esc(item.content)}</div>` : ""}
-      ${["request", "response", "tool"].includes(item.kind) ? `<details data-event="${item.id}"><summary>查看详情</summary><pre class="agent-payload">正在读取…</pre></details>` : ""}`);
-    if (item.turn && ["request", "response", "tool"].includes(item.kind)) {
-      let group = list.querySelector(`[data-trace-turn="${CSS.escape(item.turn)}"]`);
-      if (!group) {
-        group = document.createElement("li");
-        group.className = "agent-event agent-trace";
-        group.dataset.traceTurn = item.turn;
-        group.innerHTML = "<details><summary><span>处理记录</span></summary><ol></ol></details>";
-        if (prepend) list.prepend(group);
-        else list.append(group);
-      }
-      const entries = group.querySelector("ol");
-      if (prepend) entries.prepend(row);
-      else entries.append(row);
-      const count = entries.children.length;
-      group.querySelector("summary span").textContent = `处理记录 · ${count} 项`;
-    } else if (prepend) list.prepend(row);
-    else list.append(row);
-    const disclosure = row.querySelector("details[data-event]");
-    if (disclosure) disclosure.addEventListener("toggle", async () => {
-      if (!disclosure.open || disclosure.dataset.loaded) return;
-      const target = disclosure.querySelector("pre");
-      try {
-        const response = await api(`${agentEndpoint(panel.dataset.project)}/events/${item.id}`);
-        try { target.textContent = JSON.stringify(JSON.parse(response.content), null, 2); }
-        catch { target.textContent = response.content; }
-        disclosure.dataset.loaded = "true";
-      } catch (ex) { target.textContent = ex.message; }
-    });
+    unread = true;
   }
-  if (prepend) list.scrollTop += list.scrollHeight - height;
-  else if (wasAtEnd) list.scrollTop = list.scrollHeight;
+  panel.querySelector("#agent-chat-empty").hidden = !!list.children.length;
+  if (!prepend && unread) {
+    if (atEnd || view.follow) { list.scrollTop = list.scrollHeight; latest.hidden = true; }
+    else latest.hidden = false;
+  } else if (prepend) list.scrollTop += list.scrollHeight - height;
+}
+
+function showAgentActivity(panel, view) {
+  const list = panel.querySelector(".agent-activity-events");
+  const records = [...view.activity.records.values()].sort((a, b) => b.id - a.id);
+  const existing = new Map([...list.children].map((entry) => [entry.dataset.jobGroup, entry]));
+  const groups = new Map();
+  for (const item of records) {
+    const key = item.job || "project";
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(item);
+  }
+  for (const [key, node] of existing) if (!groups.has(key)) node.remove();
+  let next = list.firstElementChild;
+  for (const [key, items] of groups) {
+    const last = items[0];
+    let entry = existing.get(key);
+    if (!entry) {
+      entry = document.createElement("li");
+      entry.dataset.jobGroup = key;
+      const task = key === "project" ? "应用记录" : "任务 " + key;
+      entry.innerHTML = `<details data-group="${esc(key)}"><summary><span><strong>${esc(task)}</strong><small></small></span><time></time></summary>
+        <div class="agent-activity-body">${last.job ? `<a class="record-link" href="#jobs/${esc(last.job)}">打开任务</a>` : ""}<ol></ol></div></details>`;
+    }
+    // Reuse expanded nodes and already-read raw records during live updates.
+    if (entry !== next) list.insertBefore(entry, next);
+    next = entry.nextElementSibling;
+    entry.querySelector("summary small").textContent = last.title;
+    const clock = entry.querySelector("summary time");
+    clock.dateTime = last.at; clock.textContent = jobTime(last.at);
+    const container = entry.querySelector("ol");
+    const incident = items.find((x) => x.kind === "incident" || x.title === "已附加失败截图");
+    if (last.job && incident && !entry.querySelector(".agent-failure-frame")) {
+      container.insertAdjacentHTML("beforebegin", `<details class="agent-failure-frame"><summary>本任务最近一次失败画面</summary>
+        <img class="agent-frame" loading="lazy" src="${agentEndpoint(panel.dataset.project)}/jobs/${encodeURIComponent(last.job)}/frame" alt="本任务最近一次失败画面"></details>`);
+    }
+    const rows = new Map([...container.children].map((node) => [node.dataset.eventId, node]));
+    for (const [id, node] of rows) if (!view.activity.records.has(Number(id))) node.remove();
+    let current = container.firstElementChild;
+    for (const item of [...items].reverse()) {
+      const row = rows.get(String(item.id)) || agentRecord(panel, item);
+      row.dataset.eventId = item.id;
+      if (row !== current) container.insertBefore(row, current);
+      current = row.nextElementSibling;
+    }
+  }
+  panel.querySelector("#agent-activity-status").textContent = records.length ? "" : "暂无任务记录。开始截图生产后会显示在这里。";
+}
+
+function streamAgentActivity(panel, view) {
+  const activity = view.activity;
+  if (activity.stream || view.surface !== "activity" || !activity.loaded || !panel.isConnected) return;
+  const last = Math.max(0, ...activity.records.keys());
+  const stream = activity.stream = new EventSource(`${agentEndpoint(panel.dataset.project)}/stream?surface=activity&after=${last}`);
+  const status = panel.querySelector("#agent-activity-status");
+  stream.onmessage = (event) => {
+    if (!panel.isConnected || agentView !== view || view.surface !== "activity") { stream.close(); return; }
+    let item;
+    try { item = JSON.parse(event.data); } catch { return; }
+    if (activity.records.has(item.id)) return;
+    activity.records.set(item.id, item);
+    activity.first ||= item.id;
+    showAgentActivity(panel, view);
+  };
+  stream.onopen = () => {
+    if (panel.isConnected) status.textContent = activity.records.size ? "" : "暂无任务记录。";
+  };
+  stream.onerror = () => { if (panel.isConnected) status.textContent = "正在重连任务记录…"; };
+}
+function closeAgentStreams(view) {
+  view?.stream?.close();
+  if (view) view.stream = null;
+  view?.activity?.stream?.close();
+  if (view?.activity) view.activity.stream = null;
+}
+
+async function loadAgentActivity(panel, view, older = false) {
+  const activity = view.activity, status = panel.querySelector("#agent-activity-status");
+  if (activity.loading) return;
+  if (!older) { activity.stream?.close(); activity.stream = null; }
+  activity.loading = true;
+  const refresh = panel.querySelector("#agent-refresh-activity"), earlier = panel.querySelector("#agent-older-activity");
+  refresh.disabled = earlier.disabled = true;
+  status.textContent = "正在读取任务记录…";
+  try {
+    const page = await api(agentURL(panel, "activity", older && activity.first ? { before: activity.first } : {}));
+    if (!panel.isConnected || agentView !== view) return;
+    if (!older) activity.records.clear();
+    for (const item of page.events) activity.records.set(item.id, item);
+    activity.first = page.events[0]?.id || 0;
+    activity.loaded = true;
+    earlier.hidden = !page.more;
+    showAgentActivity(panel, view);
+    streamAgentActivity(panel, view);
+  } catch (ex) { if (panel.isConnected) status.textContent = ex.message; }
+  finally { activity.loading = false; refresh.disabled = earlier.disabled = false; }
+}
+
+function switchAgentSurface(panel, view, selected) {
+  view.surface = selected;
+  for (const tab of panel.querySelectorAll("[data-agent-surface]")) {
+    const active = tab.dataset.agentSurface === selected;
+    tab.setAttribute("aria-selected", String(active));
+    tab.tabIndex = active ? 0 : -1;
+    panel.querySelector("#" + tab.getAttribute("aria-controls")).hidden = !active;
+  }
+  if (selected === "activity") {
+    if (!view.activity.loaded) loadAgentActivity(panel, view);
+    else streamAgentActivity(panel, view);
+  } else {
+    view.activity.stream?.close();
+    view.activity.stream = null;
+  }
 }
 
 async function renderAgent(key, current, navigating) {
@@ -1265,88 +1402,149 @@ async function renderAgent(key, current, navigating) {
     <input id="agent-search" type="search" placeholder="搜索应用">
     <div class="agent-projects">${projects.map((p) => `<a href="#agent/${esc(p.id)}" ${p.id === key ? 'aria-current="page"' : ""}>${esc(p.name)}</a>`).join("")}</div></aside>`;
   if (!key || !project) {
-    agentView?.stream?.close();
+    closeAgentStreams(agentView);
     content.innerHTML = head("应用对话") + `<section class="card agent-layout">${sidebar}
       <div class="agent-empty">${empty(projects.length ? "选择一个应用查看对话。" : "绑定白包应用后即可开启对话。")}</div></section>`;
     return;
   }
   let panel = $("#agent-panel");
   if (panel?.dataset.project !== key) {
-    agentView?.stream?.close();
-    content.innerHTML = head("应用对话") +
-      `<section class="agent-layout">${sidebar}
+    closeAgentStreams(agentView);
+    content.innerHTML = head("应用对话") + `<section class="agent-layout">${sidebar}
       <section class="card section-gap agent-panel" id="agent-panel" data-project="${esc(key)}">
         <header class="agent-thread-head"><h2>${esc(project.name)}</h2>${actionLink("#projects/" + key, "应用任务", {style: "quiet"})}</header>
-        <details class="agent-capabilities"><summary>平台技能与证据</summary><p class="hint"></p></details>
-        <button type="button" class="quiet" id="agent-older" hidden>加载更早记录</button>
-        <ol class="agent-events" aria-label="应用对话记录"></ol>
-        <p id="agent-status" class="hint" role="status">正在读取对话…</p>
-        <div id="agent-form" hidden>
-          <loquix-chat-composer variant="contained" max-length="4000" placeholder="询问失败原因，或补充生产要求">
-            <label slot="footer" class="check"><input type="checkbox" name="guidance"> 用于后续生产与回修</label>
-          </loquix-chat-composer>
-          <button type="button" class="quiet" id="agent-resend" hidden>重发消息</button>
+        <div class="agent-surfaces" role="tablist" aria-label="查看内容">
+          <button id="agent-tab-chat" type="button" role="tab" data-agent-surface="chat" aria-selected="true" aria-controls="agent-surface-chat">对话</button>
+          <button id="agent-tab-activity" type="button" role="tab" data-agent-surface="activity" aria-selected="false" aria-controls="agent-surface-activity" tabindex="-1">任务记录</button>
+        </div>
+        <div class="agent-surface" id="agent-surface-chat" role="tabpanel" aria-labelledby="agent-tab-chat">
+          <button type="button" class="quiet" id="agent-older" hidden>加载更早的对话</button>
+          <div id="agent-chat-empty" class="agent-chat-empty">${empty("还没有对话。可以问某次截图为什么失败，或补充下一次生产的要求。")}</div>
+          <ol class="agent-events" aria-label="应用对话记录"></ol>
+          <button type="button" id="agent-latest" class="quiet" hidden>回到最新回复 ↓</button>
+          <p id="agent-status" class="hint agent-thread-status" role="status">正在读取对话…</p>
+          <form id="agent-form" hidden>
+            <label class="sr-only" for="agent-input">给截图智能体发消息</label>
+            <textarea id="agent-input" rows="2" maxlength="4000" placeholder="询问失败原因，或补充生产要求"></textarea>
+            <div class="agent-composer-actions">
+              <label class="check"><input type="checkbox" name="guidance"> <span>作为后续生产要求</span></label>
+              <div><button type="button" class="quiet" id="agent-resend" hidden>重试发送</button>
+              <button type="submit" class="accent" id="agent-send" disabled>发送</button></div>
+            </div>
+            <p class="hint">默认只是提问。勾选后，这条消息也会用于此应用之后的生产与回修。</p>
+          </form>
+        </div>
+        <div class="agent-surface" id="agent-surface-activity" role="tabpanel" aria-labelledby="agent-tab-activity" hidden>
+          <div class="agent-activity-header"><p class="hint">打包、实拍和自动回修记录。展开任务查看原始证据。</p>
+            <button type="button" class="quiet" id="agent-refresh-activity">刷新</button></div>
+          <p id="agent-activity-status" class="hint" role="status"></p>
+          <ol class="agent-activity-events" aria-label="任务记录"></ol>
+          <button type="button" class="quiet" id="agent-older-activity" hidden>加载更早的任务记录</button>
+          <details class="agent-capabilities"><summary>平台技能与证据</summary><p class="hint"></p></details>
         </div>
       </section></section>`;
     panel = $("#agent-panel");
-    agentView = { first: 0, last: 0, sending: false, requestId: "" };
-    panel.querySelector("loquix-chat-composer").addEventListener("loquix-submit", (event) =>
-      sendAgentMessage(panel, event.detail.content));
-    panel.querySelector("#agent-resend").onclick = () => sendAgentMessage(panel, agentView.draft);
+    const previous = agentPendingRequests.get(key);
+    const view = agentView = { first: 0, last: 0, sending: !!previous?.sending, pending: false, surface: "chat",
+      retry: previous?.sending ? null : previous?.request,
+      replies: new Map(), completed: new Set(), seen: new Set(), activity: { records: new Map() } };
+    const input = panel.querySelector("#agent-input");
+    const form = panel.querySelector("#agent-form");
+    const guidance = form.elements.guidance;
+    const list = panel.querySelector(".agent-events");
+    const saved = agentDrafts.get(key);
+    input.value = saved?.text || "";
+    guidance.checked = !!saved?.guidance;
+    const saveDraft = () => {
+      if (input.value || guidance.checked) agentDrafts.set(key, { text: input.value, guidance: guidance.checked });
+      else agentDrafts.delete(key);
+      showAgentStatus(panel, view);
+    };
+    input.addEventListener("input", saveDraft);
+    guidance.addEventListener("change", saveDraft);
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing) {
+        event.preventDefault();
+        if (!panel.querySelector("#agent-send").disabled) form.requestSubmit();
+      }
+    });
+    form.addEventListener("submit", (event) => { event.preventDefault(); sendAgentMessage(panel); });
+    panel.querySelector("#agent-resend").onclick = () => sendAgentMessage(panel, true);
+    for (const tab of panel.querySelectorAll("[data-agent-surface]")) {
+      tab.onclick = () => switchAgentSurface(panel, view, tab.dataset.agentSurface);
+      tab.onkeydown = (event) => {
+        if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+        event.preventDefault();
+        const next = event.key === "Home" ? "chat" : event.key === "End" ? "activity" : view.surface === "chat" ? "activity" : "chat";
+        switchAgentSurface(panel, view, next);
+        panel.querySelector("#agent-tab-" + next).focus();
+      };
+    }
+    panel.querySelector("#agent-refresh-activity").onclick = () => loadAgentActivity(panel, view);
+    panel.querySelector("#agent-older-activity").onclick = () => loadAgentActivity(panel, view, true);
+    panel.querySelector("#agent-latest").onclick = (ev) => { list.scrollTop = list.scrollHeight; ev.currentTarget.hidden = true; };
+    list.addEventListener("scroll", () => {
+      if (list.scrollHeight - list.scrollTop - list.clientHeight < 30) panel.querySelector("#agent-latest").hidden = true;
+      else view.follow = false;
+    });
     panel.querySelector("#agent-older").onclick = async (event) => {
       const control = event.currentTarget;
-      const view = agentView;
+      if (!view.first || control.disabled) return;
       control.disabled = true;
       try {
-        const page = await api(`${agentEndpoint(key)}?before=${view.first}`);
-        if (!panel.isConnected) return;
-        showAgentEvents(panel, page.events, true);
+        const page = await api(agentURL(panel, "chat", { before: view.first }));
+        if (!panel.isConnected || agentView !== view) return;
+        showAgentEvents(panel, view, page.events, true);
         view.first = page.events[0]?.id || view.first;
         control.hidden = !page.more;
-      } catch (ex) {
-        if (panel.isConnected) panel.querySelector("#agent-status").textContent = ex.message;
-      } finally { control.disabled = false; }
+      } catch (ex) { if (panel.isConnected) { view.error = ex.message; showAgentStatus(panel, view); } }
+      finally { control.disabled = false; }
     };
   }
   const view = agentView;
-  const status = panel.querySelector("#agent-status");
-  if (view.stream) return;
-  const cursor = view.last;
+  if (view.stream || view.loading) return;
+  view.loading = true;
   try {
-    const data = await api(`${agentEndpoint(key)}?after=${cursor}`);
-    if (!current() || !panel.isConnected || agentView !== view || view.last !== cursor) return;
-    if (!cursor) {
+    const data = await api(agentURL(panel, "chat", { after: view.last }));
+    if (!current() || !panel.isConnected || agentView !== view) return;
+    if (!view.last) {
       view.first = data.events[0]?.id || 0;
       panel.querySelector("#agent-older").hidden = !data.more;
     }
-    showAgentEvents(panel, data.events);
+    showAgentEvents(panel, view, data.events);
     view.last = data.events.at(-1)?.id || view.last;
+    view.pending = !!data.pending;
+    view.error = "";
     panel.querySelector(".agent-capabilities p").textContent =
-      `技能 · ${data.skills.join("、")}。证据 · ${data.tools.join("、")}。`;
+      `技能：${(data.skills || []).join("、")}。证据：${(data.tools || []).join("、")}。`;
     panel.querySelector("#agent-form").hidden = !data.can_send;
-    panel.querySelector("loquix-chat-composer").submitDisabled = Boolean(data.pending);
-    status.textContent = data.pending ? `${panel.dataset.agentPhase || "智能体正在处理"}…`
-      : !view.last ? "暂无对话。生产开始后，模型请求和校验结果会出现在这里。" : "";
-    const stream = new EventSource(`${agentEndpoint(key)}/stream?after=${view.last || 0}`);
+    showAgentStatus(panel, view);
+    const stream = new EventSource(`${agentEndpoint(key)}/stream?surface=chat&after=${view.last}`);
     view.stream = stream;
     stream.onopen = () => {
-      if (panel.isConnected && !panel.dataset.agentPhase) status.textContent = "";
+      if (!panel.isConnected || agentView !== view) { stream.close(); return; }
+      view.reconnecting = false; showAgentStatus(panel, view);
     };
     stream.onmessage = (event) => {
-      if (!panel.isConnected) { stream.close(); return; }
-      const item = JSON.parse(event.data);
+      if (!panel.isConnected || agentView !== view) { stream.close(); return; }
+      let item;
+      try { item = JSON.parse(event.data); } catch { return; }
       if (item.id <= view.last) return;
-      showAgentEvents(panel, [item]);
+      showAgentEvents(panel, view, [item]);
       view.first ||= item.id;
       view.last = item.id;
+      if (item.kind === "assistant" || item.kind === "error") view.follow = false;
+      showAgentStatus(panel, view);
     };
     stream.addEventListener("pending", (event) => {
-      if (!panel.isConnected) { stream.close(); return; }
-      panel.querySelector("loquix-chat-composer").submitDisabled = view.sending || Number(event.data) > 0;
-      status.textContent = Number(event.data) > 0 ? `${panel.dataset.agentPhase || "智能体正在处理"}…` : "";
+      if (!panel.isConnected || agentView !== view) { stream.close(); return; }
+      view.pending = Number(event.data) > 0;
+      if (!view.pending) view.phase = "";
+      showAgentStatus(panel, view);
     });
-    stream.onerror = () => { if (panel.isConnected) status.textContent = "正在重连对话…"; };
-  } catch (ex) { if (current()) status.textContent = ex.message; }
+    stream.onerror = () => { if (panel.isConnected) { view.reconnecting = true; showAgentStatus(panel, view); } };
+  } catch (ex) { if (current()) { view.error = ex.message; showAgentStatus(panel, view); } }
+  finally { view.loading = false; }
 }
 
 document.addEventListener("input", (event) => {
@@ -2157,41 +2355,52 @@ document.addEventListener("submit", async (e) => {
   }
 });
 
-async function sendAgentMessage(panel, text) {
-  const view = agentView;
-  const message = text?.trim();
-  if (!message || view.sending) return;
-  const composer = panel.querySelector("loquix-chat-composer");
-  const checkbox = panel.querySelector("[name=guidance]");
-  const retry = panel.querySelector("#agent-resend");
-  const status = panel.querySelector("#agent-status");
-  const guidance = checkbox.checked;
-  if (view.draft !== message || view.guidance !== guidance) view.requestId = "";
-  view.draft = message;
-  view.guidance = guidance;
-  view.requestId ||= crypto.randomUUID();
-  view.sending = composer.submitDisabled = true;
-  retry.hidden = true;
-  status.textContent = "正在发送…";
+async function sendAgentMessage(panel, resend = false) {
+  const view = agentView, key = panel.dataset.project;
+  if (!view || view.sending || view.pending || !panel.isConnected) return;
+  const input = panel.querySelector("#agent-input"), guidance = panel.querySelector("[name=guidance]");
+  const previous = agentPendingRequests.get(key);
+  if (previous?.sending) return;
+  const prior = view.retry || previous?.request;
+  const message = resend ? prior?.message : input.value.trim();
+  if (!message) return;
+  const isGuidance = resend ? prior.guidance : guidance.checked;
+  const request = prior && prior.message === message && prior.guidance === isGuidance
+    ? prior : { message, guidance: isGuidance, request_id: crypto.randomUUID() };
+  agentPendingRequests.set(key, {request, sending: true});
+  view.sending = true;
+  view.error = ""; view.retry = null; view.follow = true;
+  showAgentStatus(panel, view);
+  const active = () => {
+    const next = $("#agent-panel");
+    return next?.dataset.project === key && next.isConnected ? [next, agentView] : [];
+  };
   try {
-    await api(agentEndpoint(panel.dataset.project), { message, guidance, request_id: view.requestId });
-    checkbox.checked = false;
-    view.requestId = "";
-    if (panel.isConnected) status.textContent = "智能体正在处理…";
-  } catch (ex) {
-    if (panel.isConnected) {
-      status.textContent = ex.message;
-      composer.submitDisabled = false;
-      retry.hidden = false;
+    const result = await api(agentEndpoint(key), request);
+    agentPendingRequests.delete(key);
+    const saved = agentDrafts.get(key);
+    if (saved?.text.trim() === request.message && saved?.guidance === request.guidance) agentDrafts.delete(key);
+    const [next, state] = active();
+    if (!state) return;
+    const latestInput = next.querySelector("#agent-input"), latestGuidance = next.querySelector("[name=guidance]");
+    if (latestInput.value.trim() === request.message && latestGuidance.checked === request.guidance) {
+      latestInput.value = ""; latestGuidance.checked = false;
     }
-  } finally { view.sending = false; }
+    state.pending = !state.completed.has(result.turn);
+    state.retry = null; state.error = "";
+  } catch (ex) {
+    agentPendingRequests.set(key, {request, sending: false});
+    const [, state] = active();
+    if (state) { state.error = ex.message; state.retry = request; }
+  } finally {
+    const [next, state] = active();
+    if (state) { state.sending = false; showAgentStatus(next, state); }
+  }
 }
 
+
 window.addEventListener("hashchange", () => {
-  if (nav() !== "agent" && agentView?.stream) {
-    agentView.stream.close();
-    agentView.stream = null;
-  }
+  if (nav() !== "agent") closeAgentStreams(agentView);
 });
 document.addEventListener("input", (e) => {
   if (e.target.id === "fusionSearch") {

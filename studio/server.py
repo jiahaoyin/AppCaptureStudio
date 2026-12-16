@@ -7,6 +7,7 @@ import shutil
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlparse
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
@@ -118,8 +119,10 @@ def status():
 
 
 @app.get("/api/agent/{project}")
-def agent_conversation(project: str, after: int = Query(0, ge=0), before: int = Query(0, ge=0)):
-    result = agent.events(project, after=after, before=before)
+def agent_conversation(project: str, after: int = Query(0, ge=0), before: int = Query(0, ge=0),
+                       surface: Literal["all", "chat", "activity", "trace"] = "all",
+                       turn: str = Query("", max_length=64)):
+    result = agent.events(project, after=after, before=before, surface=surface, turn=turn)
     if result is None:
         raise HTTPException(404, "应用不存在")
     return result
@@ -134,11 +137,12 @@ def agent_event(project: str, event: int):
 
 
 @app.get("/api/agent/{project}/stream")
-async def agent_stream(request: Request, project: str, after: int = Query(0, ge=0)):
+async def agent_stream(request: Request, project: str, after: int = Query(0, ge=0),
+                       surface: Literal["all", "chat", "activity"] = "all"):
     last = request.headers.get("last-event-id", "")
     if re.fullmatch(r"\d{1,18}", last):
         after = max(after, int(last))
-    if await asyncio.to_thread(agent.events, project, after=after) is None:
+    if await asyncio.to_thread(agent.events, project, after=after, surface=surface) is None:
         raise HTTPException(404, "应用不存在")
 
     async def events():
@@ -146,7 +150,7 @@ async def agent_stream(request: Request, project: str, after: int = Query(0, ge=
         pending = None
         idle = 0
         while not await request.is_disconnected():
-            page = await asyncio.to_thread(agent.events, project, after=cursor)
+            page = await asyncio.to_thread(agent.events, project, after=cursor, surface=surface)
             if page is None:
                 return
             for item in page["events"]:
