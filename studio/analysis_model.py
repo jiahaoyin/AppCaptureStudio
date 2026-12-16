@@ -172,7 +172,7 @@ def compact_context(messages, fixed_tail, tools, *, preserve_initial=False):
 
 def send(operation, model, messages, *, source=None, image=None, trace, fixed_tail=1,
          resume=None, checkpoint=None, finalize_only=False, on_delta=None, tool_round_limit=None,
-         check_cancelled=None, analysis_attempt=0):
+         check_cancelled=None, analysis_attempt=0, route_fingerprint=None):
     from .agent import redact
 
     resume = resume or {}
@@ -237,6 +237,8 @@ def send(operation, model, messages, *, source=None, image=None, trace, fixed_ta
         elif finalize:
             outbound.append({"role": "user", "content": closing_instruction})
         request = {"operation": operation, "model": model, "messages": outbound}
+        if route_fingerprint:
+            request["route_fingerprint"] = route_fingerprint
         if finalize and final_retry and operation == "analyze":
             request["stream_reply"] = True
         if direct_output:

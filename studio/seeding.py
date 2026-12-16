@@ -46,13 +46,30 @@ def validate_injection(plan, backend):
             raise ValueError("演示素材文件名无效或重复，请使用唯一的英文文件名")
         names.add(name.casefold())
         kind = resource.get("kind")
-        if kind not in {"repo", "illustration", "speech", "text"}:
+        if not isinstance(kind, str) or kind not in {"repo", "illustration", "speech", "text"}:
             raise ValueError(f"素材 {name} 的 kind 需要 repo、illustration、speech 或 text")
         if kind == "repo":
             path = resource.get("source")
             if (not isinstance(path, str) or not repository_path(path.replace("\\", "/"))
                     or Path(path).suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp", ".wav", ".mp3", ".m4a"}):
                 raise ValueError(f"素材 {name} 需要仓库内图片或音频的相对路径")
+        suffix = Path(name).suffix.lower()
+        text = resource.get("text", "")
+        if kind == "repo" and Path(path).suffix.lower().replace(".jpeg", ".jpg") != suffix.replace(".jpeg", ".jpg"):
+            raise ValueError(f"仓库素材 {name} 必须保留原文件格式，不能仅改扩展名")
+        if kind == "illustration" and (suffix != ".png" or not isinstance(text, str) or not 1 <= len(text.strip()) <= 2000):
+            raise ValueError(f"生成插图 {name} 需要 PNG 文件名及 1～2000 字的明确素材描述")
+        if kind in ("text", "speech"):
+            if not isinstance(text, str) or not text.strip() or len(text) > 5000:
+                raise ValueError(f"演示素材 {name} 文本缺失或过长")
+            if kind == "text" and suffix not in {".txt", ".json", ".md"}:
+                raise ValueError(f"演示文本 {name} 扩展名无效")
+            if kind == "speech" and suffix != ".wav":
+                raise ValueError(f"语音素材 {name} 须使用 .wav")
+        if resource.get("delivery") not in (None, "", "gallery"):
+            raise ValueError(f"素材 {name} 仅支持 delivery=gallery 或省略该字段")
+        if resource.get("delivery") == "gallery" and suffix not in {".png", ".jpg", ".jpeg", ".webp"}:
+            raise ValueError(f"系统相册素材 {name} 必须是图片")
     keys = set()
     types = {"string": str, "int": int, "bool": bool, "double": (int, float), "stringList": list, "file": str}
     for pref in prefs:
@@ -60,6 +77,7 @@ def validate_injection(plan, backend):
         if (not isinstance(key, str) or not re.fullmatch(r"[\w.:-]{1,80}", key) or key in keys
                 or not isinstance(kind, str) or kind not in types or not isinstance(value, types[kind])
                 or (kind in {"double", "int"} and isinstance(value, bool))
+                or (kind == "int" and not -(2**63) <= value < 2**63)
                 or (kind == "stringList" and not all(isinstance(item, str) for item in value))
                 or (kind == "file" and value not in {item["name"] for item in resources})):
             raise ValueError(f"演示首选项 {key} 的键名、type、value 或文件引用无法执行，请按实际类型补正")
@@ -102,11 +120,11 @@ def materialize(plan,source,commit,dest,image_route=None, *, image_history=None)
     if not isinstance(resources,list) or not isinstance(prefs,list) or len(resources)>20 or len(prefs)>30:
         raise ValueError('演示素材或注入数量超出范围')
     dest=Path(dest);media=dest/'media';media.mkdir(exist_ok=True,parents=True)
+    backend = storage_backend(source, commit) if prefs else "none"
+    validate_injection(plan, backend)
     if image_route is None and any(item.get('kind')=='illustration' for item in resources):
         from .fusion import image_routes
         image_route=image_routes()['active'] or {}
-    backend = storage_backend(source, commit) if prefs else "none"
-    validate_injection(plan, backend)
     signature=hashlib.sha256(json.dumps([3,plan,commit,image_route,backend],sort_keys=True,ensure_ascii=False).encode()).hexdigest()
     marker=dest/'generated.json'
     if marker.is_file():

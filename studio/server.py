@@ -411,32 +411,63 @@ def new_jobs(batch: Batch):
     return {"ids":flow.enqueue(batch)}
 
 
+def _legacy_archive(job, base):
+    """Older approved exports are viewable, never eligible for a new delivery."""
+    from .common import child, sha
+
+    directory = base / "delivery"
+    if directory.is_symlink():
+        return []
+    try:
+        manifest = read(directory / "manifest.json")
+        if (manifest.get("schema_version") != 1 or manifest.get("run") != job["id"]
+                or manifest.get("project") != job["project"] or not manifest.get("approved_at")):
+            return []
+        images = []
+        for item in manifest["screenshots"]:
+            relative = item["file"]
+            if not re.fullmatch(r"screenshots/[0-9]{2}-[a-z][a-z0-9-]{0,39}\.png", relative):
+                return []
+            image = child(directory, relative)
+            original = directory / relative
+            if (original.is_symlink() or original.parent.is_symlink()
+                    or not image.is_file() or sha(image) != item["sha256"]):
+                return []
+            images.append(dict(item, file=image.name, archived_path=relative))
+        return images
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return []
+
+
 @app.get("/api/jobs/{key}")
 def job_detail(key):
-    job = flow.get(key)
-    base = flow.folder(job)
-    config = json.loads(job.pop("config"))
+    task = flow.get(key)
+    base = flow.folder(task)
+    config = json.loads(task["config"])
+    job = {k: v for k, v in task.items() if k != "config"}
     review = config.get("screenshot_review", {})
-    revision = review.get("revision")
-    candidates = flow.review_candidates(base, job["state"], revision)
+    candidates = flow.delivery_candidates(task)
+    legacy_archive = []
+    if not candidates and job["state"] == "delivered":
+        legacy_archive = _legacy_archive(job, base)
+        candidates = legacy_archive
+    required = flow.delivery_targets(task)
+    progress = [shot for shot in flow.shots(base) if flow.candidate_path(base, shot)] if job["state"] == "running" else []
+    candidate_names = {shot.get("file") for shot in candidates}
     previous = []
-    if revision and job["state"] != "delivered":
-        archived = [shot for shot in flow.archived_candidates(base)
-                    if shot.get("review_revision") != revision and flow.candidate_path(base, shot)]
-        if archived:
-            previous_revision = archived[-1].get("review_revision")
-            previous = list({shot["target"]: shot for shot in archived
-                             if shot.get("review_revision") == previous_revision}.values())
-    if job["state"]=="delivered":
-        approved = {s["sha256"] for s in read(base/"delivery/manifest.json")["screenshots"]}
-        candidates = [s for s in candidates if s["sha256"] in approved]
+    if job["state"] != "delivered":
+        # A historical image in the UI is evidence to compare, never an
+        # interchangeable replacement for a currently deliverable page.
+        active_names = candidate_names | {shot.get("file") for shot in progress}
+        archived = [shot for shot in [*flow.archived_candidates(base), *flow.shots(base)]
+                    if shot.get("file") not in active_names and flow.candidate_path(base, shot)]
+        previous = list({shot["target"]: shot for shot in archived}.values())
+    eligible = bool(required and job["state"] in {"review", "attention"} and
+                    len(required) == len(candidates) == len({shot["sha256"] for shot in candidates}) and
+                    set(required) == {shot["target"] for shot in candidates})
     analysis = read(base/"analysis.json") if (base/"analysis.json").is_file() else None
     recipe = config.get("recipe") or (analysis or {}).get("recipe") or {}
-    targets = recipe.get("targets", [])
-    if job["state"] != "delivered":
-        excluded = {target["id"] for target in targets if flow.is_feedback(target)}
-        candidates = [shot for shot in candidates if shot["target"] not in excluded and not flow.is_feedback(shot)]
-        targets = [target for target in targets if target["id"] not in excluded]
+    targets = [target for target in recipe.get("targets", []) if not flow.is_feedback(target)]
     attestation = base/"bundle/build_attestation.json"
     package = read(attestation).get("package") if attestation.is_file() else None
     log = base/"build.log"
@@ -457,10 +488,12 @@ def job_detail(key):
     startup = read(receipt) if receipt.is_file() else {}
     incident = startup.get("failure", {})
     startup_issue = incident.get("message") if startup.get("state") == "failed" else None
-    return dict(**job,targets=targets,commit=config.get("commit"),
+    return dict(**job,targets=targets,delivery_targets=required,delivery_eligible=eligible,commit=config.get("commit"),
                 summary=recipe.get("summary",""),recipe=recipe,source=config.get("source",""),dirty=config.get("dirty"),
                 screenshot_review={k: review[k] for k in ("decision", "note") if k in review},
-                previous_shots=previous,
+                previous_shots=previous, progress_shots=progress, legacy_archive=bool(legacy_archive),
+                execution_contract=(base / ("delivery" if job["state"] == "delivered" else "bundle") / "execution_contract.json").is_file(),
+                has_execution_diff=(base / "execution-diff.json").is_file(),
                 startup_issue=startup_issue,
                 platform=config.get("platform",{}).get("record"),analysis=analysis,
                 recovery=flow.recovery_status(key),feishu=notifications.latest(key),
@@ -508,6 +541,11 @@ def sync_delivery(key, confirmed: str = ""):
     if not cfg.get("fusion_id") or job["state"]!="delivered":
         raise ValueError("只有已审核交付的平台任务可以入库")
     with flow.mutex:
+        target_ids = flow.delivery_targets(job)
+        approved = flow.delivery_candidates(job)
+        if (not target_ids or len(approved) != len(target_ids)
+                or {shot["target"] for shot in approved} != set(target_ids)):
+            raise ValueError("归档缺少完整的本轮执行凭证，旧档仅供查看和下载，不能同步")
         flow.mark(key, "delivered", "正在校验 LogoGen 应用记录", "delivery")
         try:
             row=identity(cfg["fusion_id"],fresh=True)
@@ -525,18 +563,82 @@ def sync_delivery(key, confirmed: str = ""):
         return result
 
 
+def _execution_delta(bundle, analysis_path, delta_path):
+    from .agent import redact
+
+    record = read(delta_path)
+    analyzed = read(analysis_path)
+    running = read(bundle / "capture_plan.json")
+    if ((record.get("analysis_fingerprint") and record["analysis_fingerprint"] != analyzed.get("fingerprint")) or
+            (record.get("plan_sha256") and record["plan_sha256"] != flow._digest(running))):
+        raise ValueError("分析或执行计划已更新，请等待新的差异记录")
+    decision_path = bundle / "injection_plan.json"
+    decision = read(decision_path).get("decision", {}) if decision_path.is_file() else {}
+    missing = object()
+    changes, omitted = [], 0
+
+    def preview(value):
+        if value is missing:
+            return "[未设置]"
+        text = redact(json.dumps(value, ensure_ascii=False))
+        return text if len(text) <= 230 else text[:229] + "…"
+
+    def collect(old, new, path):
+        nonlocal omitted
+        if old == new:
+            return
+        if isinstance(old, dict) and isinstance(new, dict):
+            for key in sorted(old.keys() | new.keys()):
+                collect(old.get(key, missing), new.get(key, missing), path + "." + key)
+            return
+        if isinstance(old, list) and isinstance(new, list):
+            for i in range(max(len(old), len(new))):
+                collect(old[i] if i < len(old) else missing, new[i] if i < len(new) else missing, f"{path}[{i}]")
+            return
+        if len(changes) < 100:
+            sensitive_field = re.search(r"(?:api[-_]?key|access[-_]?token|password|secret)$", path, re.I)
+            changes.append({"field": redact(path), "analyzed": "[已隐藏]" if sensitive_field else preview(old),
+                            "executed": "[已隐藏]" if sensitive_field else preview(new)})
+        else:
+            omitted += 1
+
+    collect(analyzed.get("recipe", {}), running, "recipe")
+    collect(analyzed.get("injection", {}), decision, "injection")
+    return {**record, "basis": "校验后的模型方案 → 实际执行方案", "changes": changes, "omitted": omitted}
+
+
 @app.get("/api/jobs/{key}/file/{name}")
 def artifact(key,name):
     job = flow.get(key)
     base = flow.folder(job)
     if name.endswith(".png"):
+        if job["state"] == "delivered":
+            from .common import child, sha
+
+            for shot in flow.delivery_candidates(job) or _legacy_archive(job, base):
+                relative = shot.get("archived_path")
+                if relative and name in {shot.get("file"), Path(relative).name}:
+                    image = child(base / "delivery", relative)
+                    if image.is_file() and sha(image) == shot["sha256"]:
+                        return FileResponse(image, media_type="image/png")
+            # Do not fall back to mutable working files after approval.
+            raise ValueError("归档照片不存在或未通过校验")
         for shot in [*flow.shots(base), *flow.archived_candidates(base)]:
             if shot.get("file") == name and (image := flow.candidate_path(base, shot)):
                 return FileResponse(image)
         raise ValueError("产物尚未生成")
     paths = {}
-    for file in ("capture.apk","build_attestation.json","capture_plan.json","product_profile.json"):
-        paths[file] = base/"bundle"/file
+    for file in ("capture.apk", "build_attestation.json", "capture_plan.json",
+                 "product_profile.json", "execution_contract.json"):
+        location = "delivery" if job["state"] == "delivered" and file != "capture.apk" else "bundle"
+        paths[file] = base / location / file
+    if name == "execution-diff.json" and (base / name).is_file():
+        delivered = job["state"] == "delivered"
+        bundle = base / ("delivery" if delivered else "bundle")
+        analysis_path = bundle / "model_analysis.json" if delivered else base / "analysis.json"
+        return JSONResponse(_execution_delta(bundle, analysis_path, base / name), headers={
+            "Content-Disposition": 'attachment; filename="execution-diff.json"', "Cache-Control": "no-store",
+        })
     paths["build.log"] = base/"build.log"
     if job["state"]=="delivered":
         paths["store-assets.zip"] = base/"store-assets.zip"

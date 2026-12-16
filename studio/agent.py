@@ -360,7 +360,7 @@ def _answer(turn):
 
     try:
         response = send("agent_chat", model, messages, source=source_files, image=image, on_delta=publish,
-                        trace=lambda kind, title, content: record(project, job, ident, kind, title, content))
+                        route_fingerprint=channel.get("route_fingerprint"), trace=lambda kind, title, content: record(project, job, ident, kind, title, content))
     finally:
         if pending:
             record(project, "", ident, "delta", "", "".join(pending))

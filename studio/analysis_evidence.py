@@ -129,12 +129,20 @@ def failure_summary(observation):
     if observation.get("candidate_count", 0) > 1:
         labels = [" / ".join(item.get("instance_labels") or ()) for item in observation.get("candidates", ())[:6]]
         lines.append(f"同一选择器匹配 {observation['candidate_count']} 处。" + "；".join(filter(None, labels)))
-    refs = [action.get("source_ref"), *(observation.get("visible_sources") or ())[:4]]
-    for ref in dict.fromkeys(refs):
-        if not ref or not ref.startswith("source:"):
+    if state := observation.get("screen_state"):
+        lines.append("设备状态 " + json.dumps(state, ensure_ascii=False)[:600])
+    stable = [marker for marker in (observation.get("observed_stable_refs") or ()) if isinstance(marker, str)
+              and re.fullmatch(r"(?:key|semantics):[A-Za-z0-9_.:/-]{1,100}", marker) and not SECRET_LINE.search(marker)]
+    if stable:
+        lines.append("实机可见稳定标记（不要求已进入静态索引） " + " / ".join(stable[:8]))
+    refs = [action.get("source_ref"), *(observation.get("observed_source_refs") or ())[:6],
+            *(observation.get("visible_sources") or ())[:4]]
+    for ref in dict.fromkeys(ref for ref in refs if isinstance(ref, str)):
+        if not re.fullmatch(r"source:lib/[^:]+\.dart:[1-9]\d{0,8}:[1-9]\d{0,8}", ref):
             continue
         path, line, _ = ref.removeprefix("source:").rsplit(":", 2)
-        if line.isdecimal():
+        if repository_path(path) and not PRIVATE_FILE.search(path):
+            lines.append("设备或动作引用 " + ref)
             number = int(line)
             lines.append(source_link(path, max(1, number - 8), number + 14))
     return "\n".join(f"- {line}" for line in lines)
@@ -186,6 +194,23 @@ class SourceFiles:
         if self.index is None:
             self.index = source_entries(self.config)
         return self.index
+
+    def validate_references(self, recipe, injection):
+        """Check existence against the full immutable tree, never the prompt sample."""
+        root, entries, _ = self._index()
+        for target in recipe.targets:
+            path = target.evidence
+            if not (repository_path(path) and path.endswith(".dart") and path in entries and not PRIVATE_FILE.search(path)):
+                raise ValueError(f"目标「{target.title}」需要当前提交中实际存在的应用内 Dart 源文件：{path}")
+        for item in injection.get("resources", ()):
+            if item["kind"] != "repo":
+                continue
+            path = item["source"].replace("\\", "/")
+            if path not in entries or PRIVATE_FILE.search(path):
+                raise ValueError(f"仓库素材不在本次提交内：{path}")
+            from .common import run
+            if int(run([tool("git"), "cat-file", "-s", entries[path]], root)) > 20 * 1024 * 1024:
+                raise ValueError(f"仓库素材大于 20 MiB：{path}")
 
     def index_evidence(self, paths):
         if not paths:

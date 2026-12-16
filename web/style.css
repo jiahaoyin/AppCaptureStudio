@@ -1599,3 +1599,91 @@ button[hidden],
     min-height: var(--row-h);
   }
 }
+
+/* Keep the next action and page-level repair visible before technical details. */
+.model-panel.card {
+  margin: 0;
+  padding-block: var(--sp-3);
+}
+.model-panel summary {
+  margin: 0;
+}
+.device-plan:empty {
+  display: none;
+}
+.device-warning,
+.missing-preview {
+  color: var(--warn-text);
+  background: var(--warn-bg);
+  border-radius: var(--r-sm);
+  padding: var(--sp-2);
+}
+.archive-status,
+.review-panel,
+.progress-card .hint,
+#queue-results,
+#modal-title {
+  overflow-wrap: anywhere;
+}
+.review-gallery {
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+}
+.review-gallery .shot {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--sp-1);
+}
+.review-gallery .shot:has(input:checked) {
+  border-color: var(--brand);
+  background: var(--brand-bg);
+}
+.review-gallery .shot .link {
+  margin-top: auto;
+  padding-inline: 0;
+}
+.review-gallery .check {
+  cursor: pointer;
+  margin: 0;
+}
+.missing-preview {
+  width: 100%;
+  height: 190px;
+  margin-bottom: var(--sp-2);
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: var(--sp-1);
+}
+.review-confirm {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  margin-top: var(--sp-3);
+  flex-wrap: wrap;
+}
+.review-confirm p {
+  flex: 1 1 16rem;
+}
+@media (max-width: 660px) {
+  .review-gallery {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .review-confirm button {
+    width: 100%;
+  }
+}
+.page-head > :first-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.progress-card .note {
+  margin: var(--sp-2) 0;
+}
+.progress-card details:not([open]) {
+  margin-bottom: 0;
+}
+.review-panel[inert] {
+  opacity: .68;
+}

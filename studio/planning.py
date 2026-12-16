@@ -1,6 +1,7 @@
 import hashlib
 import json
 import re
+from copy import deepcopy
 from functools import lru_cache
 from pathlib import Path
 
@@ -14,7 +15,8 @@ from .analysis_evidence import (
 )
 from .analysis_model import send
 from .fusion_runtime import ANALYSIS_COMPACT_TOKENS, ANALYSIS_CONTEXT_TOKENS, ANALYSIS_MAX_TOKENS, ANALYSIS_REASONING_EFFORT
-from .models import Recipe, feedback_target
+from .models import Action, Recipe, Target, feedback_target
+from .capture_experience import hints_for
 from .source_patches import startup_wrapper
 
 SENSITIVE = re.compile(r'api.?key|secret|password|private.?key|bearer|authorization|token|session|credential|auth|consent|agreement|premium|payment|purchase|membership|entitlement|login|review.mode',re.I)
@@ -486,6 +488,7 @@ def source_labels(source):
 
 def evidence(config, *, extra_files=()):
     root, entries, paths = source_entries(config)
+    eligible_files = len(paths)
     paths = paths[:170]
     screens={}; pref_types={}; text_budget=54000
     theme_colors = {}
@@ -530,9 +533,13 @@ def evidence(config, *, extra_files=()):
                     screens.setdefault(p, literals[:8])
         if colors:
             theme_colors[p] = list(colors)[:8]
-    assets=[p for p in entries if Path(p).suffix.lower() in {'.png','.jpg','.jpeg','.webp','.wav','.mp3','.m4a'} and not p.startswith(('android/','ios/','test/','web/','macos/','linux/','windows/'))][:200]
+    assets=[p for p in entries if Path(p).suffix.lower() in {'.png','.jpg','.jpeg','.webp','.wav','.mp3','.m4a'} and not p.startswith(('android/','ios/','test/','web/','macos/','linux/','windows/'))]
     typed = {key: next(iter(types)) for key, types in sorted(pref_types.items()) if len(types) == 1}
-    proof = dict(screens=screens, assets=assets, preference_keys=list(typed), preference_types=typed,
+    proof = dict(screens=screens, assets=assets[:200], preference_keys=list(typed), preference_types=typed,
+                 ambiguous_preference_keys=sorted(key for key, types in pref_types.items() if len(types) > 1),
+                 index_coverage={"eligible_dart_files": eligible_files, "scanned_dart_files": len(paths),
+                                 "indexed_screens": len(screens), "indexed_navigation": len(navigation),
+                                 "eligible_assets": len(assets), "listed_assets": min(200, len(assets))},
                  theme_colors=theme_colors, navigation_evidence=navigation, stable_refs=stable_refs)
     if extra_files:
         SourceFiles(config, proof).index_evidence(extra_files)
@@ -541,6 +548,20 @@ def evidence(config, *, extra_files=()):
 
 def add_source_evidence(proof, path, source):
     """Make an explicitly inspected Dart file available to recipe validation."""
+    # Explicitly read files may be outside the first 170 files. Merge new reads
+    # without turning conflicting types into a single trusted type.
+    types = proof.setdefault("preference_types", {})
+    conflicts = set(proof.get("ambiguous_preference_keys", ()))
+    for key, observed in preference_types(source).items():
+        if key in types:
+            observed.add(types[key])
+        if len(observed) == 1 and key not in conflicts:
+            types[key] = next(iter(observed))
+        else:
+            conflicts.add(key)
+            types.pop(key, None)
+    proof["ambiguous_preference_keys"] = sorted(conflicts)
+    proof["preference_keys"] = sorted(types)
     labels = source_labels(source)
     routes = navigation_evidence(source, labels)
     if not labels and not routes:
@@ -805,12 +826,72 @@ def review_check(warnings, rule, check, *args, **kwargs):
         validation_note(warnings, rule, str(exc))
 
 
-def validate_plan(raw, proof, storage, *, verified_prefix=(), warnings=None):
+def _compile_advisory(recipe, warnings, name, validator, *args, **kwargs):
+    """Apply a successful enrichment atomically, never a partial failed guess."""
+    candidate = recipe.model_copy(deep=True)
+    try:
+        validator(candidate, *args, **kwargs)
+        return Recipe.model_validate(candidate.model_dump())
+    except ValueError as exc:
+        validation_note(warnings, name, str(exc))
+        return recipe
+
+
+def _check_executable_fields(data, injection):
+    """Pydantic's default extra=ignore must not silently discard a model action."""
+    def fields(value, allowed, path):
+        if isinstance(value, dict) and (extra := set(value) - set(allowed)):
+            raise ValueError(f"{path} 包含不支持的执行字段：{', '.join(sorted(extra))}")
+
+    def actions(steps, path):
+        if isinstance(steps, list):
+            for i, step in enumerate(steps):
+                fields(step, Action.model_fields, f"{path}[{i}]")
+
+    fields(injection, ("reason", "preferences", "resources"), "injection")
+    for i, pref in enumerate(injection.get("preferences", [])):
+        fields(pref, ("key", "type", "value"), f"injection.preferences[{i}]")
+    for i, resource in enumerate(injection.get("resources", [])):
+        fields(resource, ("name", "kind", "source", "text", "delivery"), f"injection.resources[{i}]")
+    if not isinstance(data, dict):
+        return
+    fields(data, Recipe.model_fields, "recipe")
+    for key in ("startup_steps", "setup"):
+        actions(data.get(key), f"recipe.{key}")
+    if isinstance(data.get("targets"), list):
+        for index, target in enumerate(data["targets"]):
+            fields(target, Target.model_fields, f"recipe.targets[{index}]")
+            if isinstance(target, dict):
+                actions(target.get("steps"), f"recipe.targets[{index}].steps")
+
+
+def _check_markers(recipe):
+    def require_compatible(required, excluded, title):
+        if any(not label.strip() for label in [*required, *excluded]):
+            raise ValueError(f"「{title}」的验收标记不能为空")
+        if {label.strip().casefold() for label in required} & {label.strip().casefold() for label in excluded}:
+            raise ValueError(f"「{title}」不能同时要求同一标记出现和消失")
+    require_compatible(recipe.entry_ready or [], recipe.entry_excludes, "业务入口")
+    require_compatible(recipe.setup_ready or [], [], "业务准备")
+    groups = [recipe.startup_steps, recipe.setup]
+    for target in recipe.targets:
+        require_compatible([*target.ready_labels, *target.demo_ready], target.ready_excludes, target.title)
+        groups.append(target.steps)
+    for group in groups:
+        for step in group:
+            require_compatible([*(step.before or ()), *(step.expect or ()), *(step.skip_if or ()),
+                                *(step.retry_on or ())], [], step.label or step.kind)
+
+
+def validate_plan(raw, proof, storage, *, verified_prefix=(), warnings=None, strict_source=False,
+                  previous_recipe=None):
     warnings = warnings if warnings is not None else []
     if not isinstance(raw, dict):
         raise ValueError("模型应返回包含画像、配方和注入清单的对象")
     profile = raw.get("profile") or {}
-    injection = raw.get("injection") or {}
+    if strict_source and not isinstance(raw.get("injection"), dict):
+        raise ValueError("必须明确返回 injection，若无需注入请提供空 resources 和 preferences")
+    injection = deepcopy(raw.get("injection") or {})
     if not isinstance(profile, dict) or not isinstance(profile.get("positioning"), str) or not profile["positioning"].strip():
         validation_note(warnings, "profile", "产品画像定位不完整，继续执行设备截图方案")
         profile = {"positioning": "应用截图", "features": []}
@@ -837,11 +918,18 @@ def validate_plan(raw, proof, storage, *, verified_prefix=(), warnings=None):
         key = pref.get("key")
         if not isinstance(key, str) or not re.fullmatch(r"[\w.:-]{1,80}", key):
             raise ValueError("演示数据键格式无效")
+        if strict_source and storage == "shared_preferences" and (
+                SENSITIVE.search(key) or key not in proof.get("preference_types", {})
+                or key in proof.get("ambiguous_preference_keys", ())):
+            raise ValueError(f"未找到安全且类型唯一的 SharedPreferences 读取依据：{key}。"
+                             "请读取实际 getter 所在源码核实；无法确认时改用内置样例或界面操作，不要写入猜测的键。")
         if key not in proof.get("preference_keys", ()):
             validation_note(warnings, "preference_source", f"演示数据键未进入静态索引：{key}")
         expected = proof.get("preference_types", {}).get(key)
         supplied_type = "string" if pref.get("type") == "file" else pref.get("type")
         if expected and expected != supplied_type:
+            if strict_source:
+                raise ValueError(f"演示数据键「{key}」读取类型为 {expected}，不能写入 {supplied_type}")
             validation_note(warnings, "preference_type", f"静态索引推断演示数据键「{key}」为 {expected} 类型，需构建与设备验收")
         if storage == "farlon_hive" and (pref.get("type") != "bool" or pref.get("value") is not True):
             raise ValueError("Farlon 的 Hive 引导标记仅支持布尔值 true")
@@ -854,6 +942,8 @@ def validate_plan(raw, proof, storage, *, verified_prefix=(), warnings=None):
 
     validate_injection(injection, storage)
     recipe_data = raw.get("recipe")
+    if strict_source:
+        _check_executable_fields(recipe_data, injection)
     if isinstance(recipe_data, dict):
         def action_data(actions):
             if not isinstance(actions, list):
@@ -876,9 +966,13 @@ def validate_plan(raw, proof, storage, *, verified_prefix=(), warnings=None):
         recipe = Recipe.model_validate(recipe_data)
     except ValidationError as exc:
         raise ValueError(recipe_error(exc)) from None
-    review_check(warnings, "capture_targets", validate_capture_targets, recipe)
-    review_check(warnings, "tab_coverage", validate_tab_coverage, recipe.model_copy(deep=True), proof,
-                 verified_prefix=verified_prefix)
+    if strict_source:
+        validate_capture_targets(recipe)
+        _check_markers(recipe)
+    else:
+        review_check(warnings, "capture_targets", validate_capture_targets, recipe)
+    recipe = _compile_advisory(recipe, warnings, "tab_coverage", validate_tab_coverage, proof,
+                               verified_prefix=verified_prefix)
     if not recipe.summary.strip():
         recipe.summary = "、".join(target.title for target in recipe.targets)
     for target in recipe.targets:
@@ -986,8 +1080,13 @@ def validate_plan(raw, proof, storage, *, verified_prefix=(), warnings=None):
     for stage, steps in action_groups:
         for index, action in enumerate(steps, 1):
             check_action(action, stage, index)
-    review_check(warnings, "startup_controls", validate_startup_controls, recipe.model_copy(deep=True), proof)
+    if not verified_prefix:
+        recipe = _compile_advisory(recipe, warnings, "startup_controls", validate_startup_controls, proof)
     bind_gallery_resources(recipe, injection)
+    if strict_source:
+        validate_action_contract(recipe, previous_recipe=previous_recipe)
+        _check_markers(recipe)
+        recipe = Recipe.model_validate(recipe.model_dump())
     return recipe, profile, injection
 
 
@@ -1099,7 +1198,8 @@ def validate_startup_controls(recipe, proof):
                     if len(step.before or ()) >= 8:
                         raise SourceLocatorError(f"请用 {gate_ref} 替换「{gate['label']}」点击前的可见文字标记")
                     step.before = [*(step.before or ()), gate_ref]
-                previous.skip_if = [gate_ref]
+                if not previous.skip_if:
+                    previous.skip_if = [gate_ref]
         if step.kind != "tap" or step.source_ref or step.stable_ref:
             continue
         labels = {label.casefold().strip() for label in step.expect or ()}
@@ -1115,12 +1215,14 @@ def validate_startup_controls(recipe, proof):
 
 def validate_action_contract(recipe, *, previous_recipe=None):
     """Check new model plans before sending critical transitions to the device."""
-    groups = [("启动准备", recipe.setup, None),
+    groups = [("首启", recipe.startup_steps, recipe.entry_ready), ("业务准备", recipe.setup, recipe.setup_ready),
               *((target.title, target.steps, target.ready_labels) for target in recipe.targets)]
     for title, steps, ready in groups:
         for index, action in enumerate(steps):
             following = steps[index + 1] if index + 1 < len(steps) else None
             if action.kind == "pick_image":
+                if not index or steps[index - 1].kind != "tap":
+                    raise ValueError(f"「{title}」第 {index + 1} 步选图必须紧跟打开系统相册的 tap")
                 if not action.expect:
                     raise ValueError(f"「{title}」第 {index + 1} 步选图缺少应用已接收图片的 expect")
                 if index and steps[index - 1].before and set(action.expect) <= set(steps[index - 1].before):
@@ -1135,8 +1237,8 @@ def validate_action_contract(recipe, *, previous_recipe=None):
                     raise ValueError(f"「{title}」第 {index + 1} 步打开系统相册后应直接执行 pick_image")
                 continue
             if not action.expect and (action.kind == "tap" or not following):
-                expected = following.before if following else ready
-                if not expected or set(expected) == set(action.before or ()):
+                expected = following.before if following and not following.skip_if else ready if not following else None
+                if not expected or set(expected) <= set(action.before or ()):
                     raise ValueError(f"「{title}」第 {index + 1} 步缺少可验证的结果 expect")
                 action.expect = list(expected)
     validate_route_continuity(recipe, previous_recipe)
@@ -1180,13 +1282,13 @@ def validate_route_continuity(recipe, previous_recipe=None):
 
     if recipe.startup_steps and recipe.startup_steps[-1].kind != "tap_if_present":
         check(recipe.startup_steps[-1].expect, recipe.entry_ready, "「首启结束」到「业务入口」")
-    if recipe.setup and not recipe.setup_ready and not recipe.setup[0].skip_if:
+    if recipe.setup and not recipe.setup[0].skip_if:
         check(recipe.entry_ready, recipe.setup[0].before, "「启动入口」到「业务准备」", excluded=recipe.entry_excludes)
     if recipe.setup and recipe.setup_ready and not recipe.setup[-1].skip_if:
         check(recipe.setup[-1].expect, recipe.setup_ready, "「业务准备结束」到「演示数据就绪」")
     ready = recipe.setup_ready or (recipe.setup[-1].expect if recipe.setup else recipe.entry_ready)
     preceding_title = "启动准备"
-    excluded = ()
+    excluded = () if recipe.setup else recipe.entry_excludes
     for target in recipe.targets:
         old_target = old_targets.get(target.id)
         first = target.steps[0] if target.steps else None
@@ -1235,7 +1337,8 @@ def validate_repair_progress(recipe, injection, previous_recipe, previous_inject
         raise ValueError("设备仍在首启页面，请修改首启源码策略或首启操作")
     if any(injection.get(key, []) != previous_injection.get(key, []) for key in ("resources", "preferences")):
         return
-    if (recipe.entry_ready, recipe.entry_excludes, recipe.setup) != (previous.entry_ready, previous.entry_excludes, previous.setup):
+    if (recipe.entry_ready, recipe.entry_excludes, recipe.setup, recipe.setup_ready) != (
+            previous.entry_ready, previous.entry_excludes, previous.setup, previous.setup_ready):
         return
     if target_id == "setup":
         raise ValueError("失败点在启动链路，修订需要更改入口断言或启动步骤")
@@ -1252,12 +1355,14 @@ def validate_repair_progress(recipe, injection, previous_recipe, previous_inject
                          step.within, step.anchor, step.reveal, step.skip_if) for step in target.steps]
 
             if (old.evidence == updated.evidence and visual_actions(old) == visual_actions(updated)
-                    and not (observation["presentation_issue"].startswith("画面近乎纯色")
+                    and not (str(observation["presentation_issue"]).startswith("画面近乎纯色")
                              and old.ready_labels != updated.ready_labels)):
                 raise ValueError("截图画面校验失败，须更换截图目标或改变实际操作，单改就绪标记无法改变画面")
             return
         action = observation.get("action") or {}
         upto = action.get("index", len(old.steps))
+        if type(upto) is not int or not 1 <= upto <= len(old.steps):
+            upto = len(old.steps)
         if observation.get("failure_kind") in {"selector_missing", "selector_ambiguous"} and 1 <= upto <= len(updated.steps):
             def selector(step):
                 return (step.kind, step.stable_ref or step.source_ref or step.label,
@@ -1274,16 +1379,94 @@ def validate_repair_progress(recipe, injection, previous_recipe, previous_inject
         raise ValueError(f"实际失败发生在第 {index + 1} 个目标「{old.title}」，修订没有改变抵达该处的动作")
 
 
+def _document_text(config):
+    platform = (config.get("platform") or {}).get("document") or {}
+    text = config.get("doc_text", platform.get("text", ""))
+    if not isinstance(text, str):
+        raise ValueError("产品说明必须是文本，不能退回过期的平台文档")
+    return text
+
+
+def document_identity(config):
+    """Identify the actual text consumed by analysis and capture, not a platform attachment."""
+    platform = (config.get("platform") or {}).get("document") or {}
+    text = _document_text(config)
+    local = "doc_text" in config and (config.get("document") or text != platform.get("text", ""))
+    return {"source": "local_override" if local else platform.get("source"),
+            "sha256": hashlib.sha256(text.encode()).hexdigest(), "characters": len(text)}
+
+
+def _compiled_digest(recipe, injection):
+    return hashlib.sha256(json.dumps([recipe.model_dump(), injection], ensure_ascii=False, sort_keys=True,
+                                      separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def _compile_changes(raw, recipe, injection):
+    """List changed execution paths without copying payloads or secrets to diagnostics."""
+    changes = []
+    def compare(before, after, path):
+        if before == after:
+            return
+        if isinstance(before, dict) and isinstance(after, dict):
+            for key in sorted(before.keys() | after.keys()):
+                if key not in before and after[key] in (None, [], "", False):
+                    continue
+                compare(before.get(key), after.get(key), f"{path}.{key}")
+        elif isinstance(before, list) and isinstance(after, list) and len(before) == len(after):
+            for i, (a, b) in enumerate(zip(before, after)):
+                compare(a, b, f"{path}[{i}]")
+        else:
+            changes.append(path)
+    compare(raw.get("recipe"), recipe.model_dump(), "recipe")
+    compare(raw.get("injection"), injection, "injection")
+    return changes
+
+
+def _repair_contract(recipe, injection, previous, previous_injection, observation, proof, strict, warnings):
+    if not previous:
+        if strict:
+            raise ValueError("修订缺少当前提交实际执行的旧配方，不能凭空替换")
+        return
+    old = Recipe.model_validate(previous)
+    prefix = observation.get("verified_prefix") or []
+    old_data = old.model_dump()
+    if strict:
+        def target_identity(plan):
+            return [(t.id, t.title, t.evidence) for t in plan.targets]
+        if target_identity(recipe) != target_identity(old):
+            raise ValueError("自动回修必须保留全部目标的 ID、顺序、标题和源码依据，不得换页；如需更换目标请人工修订")
+        if (observation.get("target") or "setup") not in {"setup", *(t.id for t in old.targets)}:
+            raise ValueError("失败现场与本次执行的目标不一致，请重新核对设备现场")
+        if observation.get("failure_kind") == "demo_not_ready":
+            # Rebuilding demonstration data invalidates all affected checkpoints.
+            # Still protect already accepted page definitions and the startup gate.
+            old_data.update(setup=recipe.model_dump()["setup"], setup_ready=recipe.setup_ready)
+            protected_injection = injection
+        else:
+            protected_injection = previous_injection
+        validate_repair_prefix(recipe, injection, old_data, protected_injection, prefix)
+    else:
+        review_check(warnings, "verified_prefix", validate_repair_prefix,
+                     recipe, injection, previous, previous_injection, prefix)
+    bound = recipe.model_copy(deep=True)
+    old_bound = old.model_copy(deep=True)
+    for plan in (bound, old_bound):
+        bind_source_routes(plan, proof.get("navigation_evidence", {}))
+    arguments = (bound, injection, old_bound.model_dump(), previous_injection, observation)
+    if strict:
+        if (bound.model_dump(exclude={"summary"}) == old_bound.model_dump(exclude={"summary"})
+                and all(injection.get(key, []) == previous_injection.get(key, [])
+                        for key in ("preferences", "resources"))):
+            raise ValueError("回修没有改变实际执行路线或数据，不得仅修改摘要、说明或重复原配方")
+        validate_repair_progress(*arguments)
+    else:
+        review_check(warnings, "repair_progress", validate_repair_progress, *arguments)
+
+
 def analyze(config,base,report):
     product=config['platform']; proof=evidence(config)
     from .seeding import storage_backend
     storage = storage_backend(config["source"], config["commit"]) if config.get("source") else "none"
-    if storage == "none":
-        proof["preference_keys"] = []
-        proof["preference_types"] = {}
-    elif storage == "farlon_hive":
-        proof["preference_keys"] = ["kx7CoachMarksSeen"]
-        proof["preference_types"] = {"kx7CoachMarksSeen": "bool"}
     channel = next((c for c in fusion.channels() if c["key"] == "STYLE_ANALYZER" and c["ready"]), {})
     model = channel.get("model")
     if not model:raise ValueError('12345 平台文字分析渠道未配置完成')
@@ -1299,9 +1482,26 @@ def analyze(config,base,report):
     check_cancelled()
     agent_context = config.get("agent_context") or {}
     source = SourceFiles(config, proof) if config.get("source") and config.get("root") else None
-    if source and config.get("reference_recipe"):
-        source.index_evidence(recipe_evidence_files({"recipe": config["reference_recipe"]}))
-    supplied=dict(app=product['record']['app_name'],document=product['document'].get('text','')[:6000],**proof)
+    strict_source = config.get("mode") == "source"
+    reference = config.get("reference_recipe") if config.get("reference_commit") == config["commit"] else None
+    if strict_source and config.get("observations") and not reference:
+        raise ValueError("设备回修需要同一提交的实际执行配方，不能引用其他应用或旧版本")
+    if source and reference:
+        source.index_evidence(recipe_evidence_files({"recipe": reference}))
+    if storage in {"none", "farlon_hive"}:
+        proof["preference_types"] = {"kx7CoachMarksSeen": "bool"} if storage == "farlon_hive" else {}
+        proof["preference_keys"] = list(proof["preference_types"])
+    document = agent.redact(_document_text(config))
+    identity = document_identity(config)
+    supplied = dict(app=product["record"]["app_name"], document=document[:6000],
+                    document_info={**identity, "preview_truncated": len(document) > 6000}, **proof)
+    if source and len(document) > 6000:
+        # Split unbroken source lines so the Markdown tool can retrieve the tail.
+        lines = [line[i:i+3000] for line in document.split("\n") for i in range(0, max(1, len(line)), 3000)]
+        supplied["document_info"]["full_text"] = source.document("product", "当前产品说明", {"正文": "\n".join(lines)})
+    experience = hints_for(DATA, config, proof)
+    if experience:
+        supplied["cross_app_advice"] = experience
     if source:
         supplied.update(source_overview(proof))
         supplied["source_commit"] = source.commit
@@ -1357,12 +1557,12 @@ def analyze(config,base,report):
             "先核对各调用点的参数与 candidates[].instance_labels。共用同一 source_ref 时，使用同一实例内的实际标题、图标作为 anchor，"
             "或换成已验证的独立选择器。只有源码与现场都证明顺序稳定时才用 match_index，"
             "并用 expect 校验目标页身份。"
-            "verified_prefix 列出的目标已通过设备校验，优先保留有效画面和可复用路线。"
-            "需要更改首启、数据或前置路线时可以一起修订，工作站会保留历史截图并重新验证受影响的检查点。"
-            "从失败段追踪前后依赖。替换目标或改变动作结果时，从上一个已确认页面重新推导受影响的后续路线，"
-            "同步更新进入动作、离开路径、首个 before、中间 expect 和最终 ready。若后续目标因前置状态变化而无法到达，可重排或替换。"
-            "有 presentation_issue 时，请更换失败目标或其拍摄内容，优先选择尚未覆盖的主业务 Tab，"
-            "无合适页签时使用界面变化大的功能。只改标题或就绪标记不能解决画面重复或弹窗。"
+            "自动回修必须保留原配方所有目标的 ID、顺序、标题和源码依据，不得偷换目标。"
+            "verified_prefix 是已验收的连续前段，目标、步骤和断言原样保留。前段非空时也冻结首启、准备步骤和注入，"
+            "仅当 demo_not_ready 才能调整 setup、setup_ready 和演示注入，平台会重验受影响的检查点。"
+            "以当前实际执行配方为准，从失败段追踪前后依赖。从上一个已确认页面重新推导受影响的后续路线，"
+            "同步更新进入动作、离开路径、首个 before、中间 expect 和最终 ready。"
+            "有 presentation_issue 时，请在原业务目标内改变实际操作或拍摄内容。只改标题或就绪标记不能解决画面重复或弹窗。"
             "系统选图器未打开时先修复应用内导入动作。说明文字旁的无标签图标不可用说明文字代替点击。"
             "业务流程必经步骤要使用可核对的动作，避免把多个可选点击当作分支判断。"
             "结合 attempt_history 排除已经失败的动作或断言。页面已经有目标组件或稳定 Key 时，"
@@ -1371,14 +1571,15 @@ def analyze(config,base,report):
             "设备看到这些独有的已完成状态时不发动作。例如收藏后状态是 Favorited，"
             "查找 Favorite 的滑动和点击都应支持 skip_if=[\"Favorited\"]，不要反向取消收藏。"
         )
-    if config.get("reference_injection") is not None:
-        supplied["previous_injection"] = config["reference_injection"]
-    if config.get('reference_recipe') and config.get('reference_commit')==config['commit']:supplied['previous_capture_recipe']=config['reference_recipe']
+    if reference:
+        supplied["previous_capture_recipe"] = reference
+        if config.get("reference_injection") is not None:
+            supplied["previous_injection"] = config["reference_injection"]
     outbound = dict(supplied)
     if source:
         index = source.document("navigation", "页面和控件索引", {
-            "页面": {source_link(path): labels for path, labels in supplied["screens"].items()},
-            "路由与主 Tab": supplied["navigation_evidence"],
+            "页面": {source_link(path): labels for path, labels in proof["screens"].items()},
+            "路由与主 Tab": proof.get("navigation_evidence", {}),
         })
         outbound["screens"] = dict(list(supplied["screens"].items())[:12])
         outbound.pop("navigation_evidence", None)
@@ -1409,6 +1610,12 @@ def analyze(config,base,report):
             outbound["attempt_history"] = source.document("attempts", "本批历史复验", supplied["attempt_history"])
     prompt=json.dumps(outbound,ensure_ascii=False)
     system = "\n".join((INSTRUCTIONS, NAVIGATION_POLICY, PRESENTATION_POLICY))
+    system += (
+        "\ndocument_info 指定本次唯一产品说明，preview_truncated 时通过 full_text 补读；"
+        "index_coverage 是抽样范围，不代表仓库完整清单。首屏摘要未列出的控件和资产可用工具核实。"
+        "cross_app_advice 若存在，仅为其他已交付应用用过的结构建议和去重应用数；"
+        "added_during_repair 为回修后新增结构的应用数，不代表因果或成功率，不得作为本应用已有能力或直接执行依据。"
+    )
     system += (
         "\n先确定首启、业务入口与候选 Tab，再核对每个目标的入口、回调和结果页。"
         "main_tabs 是已识别的导航证据，可以通过源码工具补充未识别的主 Tab。"
@@ -1460,13 +1667,16 @@ def analyze(config,base,report):
             "回修首启时核对实际阻挡原因，同时纠正错误的操作或验收标记。"
             "entry_excludes 可列源码里的加载提示或阻挡文案，业务标题与加载提示同现时尚未就绪。"
             "稳定控件标识优先使用 stable_refs 中的 key: 或 semantics:，也可从完整仓库核实，精确匹配时可填 stable_ref。"
-            "关键业务操作建议有 before（真实来源页）以及 expect（真实结果），"
+            "所有 tap 必须有 before（真实来源页）以及 expect（真实结果），"
             "直接打开 Android 相册的 tap 只验 before，并紧跟 pick_image，由系统选图器验收。"
-            "pick_image 建议用 expect 校验应用已经消费图像，选择图片后仍可出现的通用标题不能证明导入成功。"
+            "pick_image 必须用 expect 校验应用已经消费图像，选择图片后仍可出现的通用标题不能证明导入成功。"
             "保存动作必须验收结果变化，不能用保存前已有的通用标题。末尾 back 要验返回页。"
             "按实际状态给 before/expect，容器及静态可见控件优先。避免等待数据为空时不存在的列表项。"
             "标记字段 entry_ready、entry_excludes、before、expect、retry_on、ready_excludes 请输出 JSON 字符串数组。"
             "即便没有资源，也要输出 injection 对象，包含 reason 和空数组 resources、preferences。"
+            "SharedPreferences 必须有本提交类型唯一的读取证据，发现索引未列的键须先 read_source 核实 getter。"
+            "严禁猜测键名或注入登录、支付、授权、同意等敏感状态。"
+            "所有目标 evidence 使用当前应用目录下确实存在的 Dart 源码路径，禁止编造路径或新增未声明的动作字段。"
         )
         system += (
             "\n可从 startup.strategies 选择源码证实的 splash_route 或 post_frame_gate。"
@@ -1478,7 +1688,7 @@ def analyze(config,base,report):
             "用 read_source 核对实际会渲染的样例，将该名称放入 demo_ready；构建会编译已证实的样例开关。"
             "样例通过 ID 或索引引用时，沿样例集合、映射函数、页面过滤和默认可视区域核对实际显示文案。"
             "需要滚动才可见的条目应安排对应操作，并以操作后可见的内容验收。"
-            "设备验收缺少样例时，重新核对数据从哪里加载，按实际结果修订数据准备或换成可展示的业务目标。"
+            "设备验收缺少样例时，重新核对数据从哪里加载，按实际结果修订数据准备和操作，不要换掉已确定的业务目标。"
         )
     system += (
         "\n平台源码索引和静态诊断是参考，可能遗漏自定义组件、动态路由和跨文件依赖。"
@@ -1487,8 +1697,13 @@ def analyze(config,base,report):
     )
     request_profile = {"reasoning_effort": ANALYSIS_REASONING_EFFORT, "max_tokens": ANALYSIS_MAX_TOKENS,
                        "context_budget": ANALYSIS_CONTEXT_TOKENS, "compact_at": ANALYSIS_COMPACT_TOKENS,
-                       "source_tools": bool(source), "conversation_version": 9}
-    fingerprint_inputs = [config["commit"], model, system, prompt, request_profile]
+                       "source_tools": bool(source), "conversation_version": 10}
+    scope = hashlib.sha256(json.dumps([config.get("fusion_id"), config.get("source"), config["commit"],
+                                      product["record"].get("app_name"),
+                                      getattr(config.get("source_debug_overlay"), "signature", None),
+                                      identity, channel.get("route_fingerprint"), request_profile],
+                                     sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    fingerprint_inputs = [scope, config["commit"], model, system, prompt, request_profile]
     if config.get("source_debug_overlay"):
         fingerprint_inputs.append(config["source_debug_overlay"].signature)
     if agent_context.get("guidance_id"):
@@ -1501,40 +1716,65 @@ def analyze(config,base,report):
     conversation_dir = config.get("conversation_base", base) / "model-conversations"
     conversation_path = conversation_dir / (fingerprint + ".json")
     path=base/'analysis.json'
-    if path.is_file() and read(path).get('fingerprint')==fingerprint:return read(path)
+    def compile_response(raw):
+        if source:
+            source.index_evidence(recipe_evidence_files(raw))
+        warnings = []
+        previous = Recipe.model_validate(reference) if reference else None
+        recipe, profile, injection = validate_plan(
+            raw, proof, storage, verified_prefix=verified_prefix, warnings=warnings,
+            strict_source=strict_source, previous_recipe=previous if config.get("observations") else None)
+        if strict_source:
+            if source:
+                source.validate_references(recipe, injection)
+            if recipe.startup_patch and not (
+                recipe.startup_patch in verified or
+                recipe.startup_patch == "entry_wrapper" and supplied["startup"]["wrapper"]
+            ):
+                raise ValueError("当前构建器没有该首启补丁的源码依据，请从 startup 中选择可用策略或使用实际首启动作")
+            if not config.get("observations") and not recipe.entry_ready:
+                validation_note(warnings, "entry_ready", "配方未单独声明业务入口，将执行首启步骤并验收首个截图目标")
+        if config.get("observations"):
+            _repair_contract(recipe, injection, reference, supplied.get("previous_injection", {}),
+                             config["observations"], proof, strict_source, warnings)
+        return recipe, profile, injection, warnings
+
     reusable = config.get("fusion_id") and not (config.get("observations") or config.get("reference_injection") or config.get("rebuild"))
     cache = None
     if reusable:
-        identity = [str(fusion.OWNER), config["source"], config["fusion_id"], fingerprint,
-                    channel.get("route_fingerprint"), product["document"].get("sha256")]
-        key = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+        cache_identity = [str(fusion.OWNER), config["source"], config["fusion_id"], fingerprint,
+                          channel.get("route_fingerprint"), identity["sha256"]]
+        key = hashlib.sha256(json.dumps(cache_identity, ensure_ascii=False).encode()).hexdigest()
         cache = DATA / "cache" / "analysis" / (key + ".json")
-        if cache.is_file():
-            try:
-                stored = read(cache)
-                if source:
-                    source.index_evidence(recipe_evidence_files(stored))
-                warnings = []
-                recipe, profile, injection = validate_plan(stored, proof, storage, warnings=warnings)
-                if "startup" in supplied:
-                    review_check(warnings, "action_contract", validate_action_contract, recipe.model_copy(deep=True))
-            except (ValueError, OSError):
-                pass
-            else:
-                if stored.get("fingerprint") == fingerprint:
-                    result = dict(stored, platform_record=product["record"],
-                                  document_source=product["document"].get("source"),
-                                  profile=profile, recipe=recipe.model_dump(), injection=injection,
-                                  validation_warnings=warnings)
-                    if project:
-                        result["guidance_id"] = agent_context.get("guidance_id", 0)
-                    cached_conversation = cache.with_suffix(".conversation.json")
-                    if cached_conversation.is_file():
-                        save(conversation_path, read(cached_conversation))
-                    save(path, result)
-                    report("复用已通过校验的同输入分析结果")
-                    trace("status", "复用已校验的同输入配方")
-                    return result
+    for candidate_path in (path, cache):
+        if not candidate_path or not candidate_path.is_file():
+            continue
+        try:
+            stored = read(candidate_path)
+            if (not isinstance(stored, dict) or stored.get("fingerprint") != fingerprint
+                    or stored.get("compiler_version") != 2 or stored.get("document_sha256") != identity["sha256"]):
+                continue
+            recipe, profile, injection, warnings = compile_response(stored)
+            if (stored.get("recipe") != recipe.model_dump() or stored.get("injection") != injection
+                    or stored.get("compiled_sha256") != _compiled_digest(recipe, injection)):
+                continue
+            result = dict(stored, platform_record=product["record"], document_source=identity["source"],
+                          profile=profile, recipe=recipe.model_dump(), injection=injection,
+                          validation_warnings=warnings)
+            if project:
+                result["guidance_id"] = agent_context.get("guidance_id", 0)
+            if candidate_path != path:
+                cached_conversation = candidate_path.with_suffix(".conversation.json")
+                if cached_conversation.is_file():
+                    conversation = read(cached_conversation)
+                    if isinstance(conversation, dict) and conversation.get("scope") == scope:
+                        save(conversation_path, conversation)
+                save(path, result)
+        except (ValueError, OSError, TypeError, KeyError):
+            continue
+        report("复用已通过校验的同输入分析结果")
+        trace("status", "复用已校验的同输入配方")
+        return result
     report('模型正在分析产品画像、截图路径和注入需求 · '+model)
     original = [dict(role="system", content=system), dict(role="user", content=prompt)]
     if config.get("observations") and supplied.get("previous_capture_recipe"):
@@ -1556,7 +1796,8 @@ def analyze(config,base,report):
         previous_path = conversation_dir / (previous_fingerprint + ".json")
         if previous_path.is_file():
             previous = read(previous_path)
-            if (previous.get("commit") == config["commit"] and previous.get("model") == model
+            if (previous.get("scope") == scope and previous.get("commit") == config["commit"]
+                    and previous.get("model") == model
                     and previous.get("route") == channel.get("route_fingerprint") and previous.get("messages")):
                 update = {
                     "instruction": "继续上一轮配方会话。按当前实际执行配方和新增现场修订，仅修改必要的内容。",
@@ -1569,6 +1810,8 @@ def analyze(config,base,report):
                     "application_conversation": supplied.get("application_conversation"),
                     "startup": supplied.get("startup"),
                     "main_tabs": outbound.get("main_tabs"),
+                    "cross_app_advice": experience,
+                    "document_info": supplied["document_info"],
                 }
                 original = [original[0], *previous["messages"][1:],
                             dict(role="user", content=json.dumps(update, ensure_ascii=False))]
@@ -1579,22 +1822,8 @@ def analyze(config,base,report):
     saved = read(session_path) if session_path.is_file() else {}
     retry_limit = 3
     if saved.get("fingerprint") != fingerprint:
-        # Older terminal tool sessions still contain valid scoped evidence for
-        # this batch. Resume text-only finalization without asking for the files again.
-        pending = saved.get("continuation") or {}
-        transcript = pending.get("messages") or []
-        try:
-            original_commit = json.loads(transcript[1]["content"]).get("source_commit")
-        except (IndexError, AttributeError, TypeError, ValueError):
-            original_commit = None
-        if (source and pending.get("final_retry") and original_commit == config["commit"]
-                and not config.get("observations")):
-            pending = {**pending, "messages": [*original, *transcript[2:]]}
-            if pending.get("late_read_used"):
-                pending["direct_output"] = "deepseek" in model.lower()
-            saved = {"continuation": pending}
-        else:
-            saved = {}
+        # Never stitch previous tool output to a changed input, model, document or commit.
+        saved = {}
     messages = saved.get("messages", original)
     continuation = saved.get("continuation")
     failures = saved.get("failures", [])
@@ -1635,7 +1864,7 @@ def analyze(config,base,report):
                             trace=trace, fixed_tail=2, resume=continuation, checkpoint=checkpoint,
                             finalize_only=attempt > 0 and not targeted_lookup,
                             tool_round_limit=2 if targeted_lookup else None, check_cancelled=check_cancelled,
-                            analysis_attempt=attempt)
+                            analysis_attempt=attempt, route_fingerprint=channel.get("route_fingerprint"))
         except ValueError as exc:
             reason = str(exc)
             trace("error", "模型请求失败", reason)
@@ -1665,48 +1894,20 @@ def analyze(config,base,report):
         check_cancelled()
         trace("response", "模型返回配方", json.dumps(raw, ensure_ascii=False))
         try:
-            if source:
-                source.index_evidence(recipe_evidence_files(raw))
-            warnings = []
-            recipe, profile, injection = validate_plan(raw, proof, storage, verified_prefix=verified_prefix, warnings=warnings)
-            previous_recipe = supplied.get("previous_capture_recipe")
-            previous = Recipe.model_validate(previous_recipe) if previous_recipe else None
-            if "startup" in supplied:
-                if recipe.startup_patch and not (
-                    recipe.startup_patch in verified or
-                    recipe.startup_patch == "entry_wrapper" and supplied["startup"]["wrapper"]
-                ):
-                    validation_note(warnings, "startup_patch", "当前构建器未匹配该首启补丁，按配方的设备操作处理并验收入口")
-                    recipe.startup_patch = None
-                review_check(warnings, "action_contract", validate_action_contract,
-                             recipe.model_copy(deep=True), previous_recipe=previous)
-                review_check(warnings, "route_continuity", validate_route_continuity, recipe, previous)
-            if (config.get("mode") == "source" and not config.get("observations")
-                    and not recipe.entry_ready):
-                validation_note(warnings, "entry_ready", "配方未单独声明业务入口，将执行首启步骤并验收首个截图目标")
-            previous_injection = supplied.get("previous_injection", {})
-            review_check(warnings, "verified_prefix", validate_repair_prefix,
-                         recipe, injection, previous_recipe, previous_injection, verified_prefix)
-            if config.get("observations") and previous_recipe:
-                # Compare the executable routes after identical source binding.
-                bound = recipe.model_copy(deep=True)
-                previous_bound = Recipe.model_validate(previous_recipe)
-                bind_source_routes(bound, proof.get("navigation_evidence", {}))
-                bind_source_routes(previous_bound, proof.get("navigation_evidence", {}))
-                review_check(warnings, "repair_progress", validate_repair_progress,
-                             bound, injection, previous_bound.model_dump(), previous_injection, config["observations"])
-            if (config.get("observations") and recipe.model_dump() == previous_recipe
-                    and all(injection.get(field, []) == previous_injection.get(field, [])
-                            for field in ("resources", "preferences"))):
-                validation_note(warnings, "unchanged_plan", "修订的配方与注入清单相同，将以设备复验和重复现场检测判断进展")
+            recipe, profile, injection, warnings = compile_response(raw)
+            compiled_sha256 = _compiled_digest(recipe, injection)
+            changes = _compile_changes(raw, recipe, injection)
+            if changes:
+                trace("validation", "执行字段规范化", json.dumps(changes, ensure_ascii=False))
         except ValueError as exc:
             detail = str(exc)[:600]
             trace("validation", "配方校验未通过", detail)
             failures.append(detail)
             retry_counts["format"] += 1
             attempt += 1
-            repair = ("修正以下问题及其影响到的后续动作或截图目标。保留仍可执行的内容，返回完整 JSON：" + detail)
-            targeted_lookup = False
+            repair = ("修正以下问题及其影响到的后续动作和断言，保留有效步骤，返回完整 JSON：" + detail)
+            targeted_lookup = bool(source and strict_source and (
+                "实际存在" in detail or "当前提交" in detail or "读取依据" in detail or "本次提交" in detail))
             repeats = failures.count(detail)
             if repeats > 1:
                 repair += (
@@ -1728,16 +1929,19 @@ def analyze(config,base,report):
             report(f"已记录 {len(warnings)} 项静态提示，继续设备执行验收")
             trace("validation", "静态提示已归档，进入设备验收", json.dumps(warnings, ensure_ascii=False))
         result = dict(fingerprint=fingerprint, commit=config["commit"], model=model, usage=response.get("usage", {}),
-                      request_profile=request_profile,
+                      request_profile=request_profile, model_route_fingerprint=channel.get("route_fingerprint"),
                       request_usage=response.get("request_usage", []),
                       finish_reason=response.get("finish_reason"),
-                      platform_record=product["record"], document_source=product["document"].get("source"),
-                      document_sha256=product["document"].get("sha256"), profile=profile, recipe=recipe.model_dump(),
+                      platform_record=product["record"], document_source=identity["source"],
+                      document_sha256=identity["sha256"], document_characters=identity["characters"],
+                      compiler_version=2, compiled_sha256=compiled_sha256, normalized_paths=changes,
+                      cross_app_advice=experience, index_coverage=proof.get("index_coverage"),
+                      profile=profile, recipe=recipe.model_dump(),
                       injection=injection, source_files=list(proof["screens"]), repair_attempts=failures,
                       retry_counts=retry_counts, validation_warnings=warnings)
         if project:
             result["guidance_id"] = agent_context.get("guidance_id", 0)
-        conversation = {"commit": config["commit"], "model": model, "route": channel.get("route_fingerprint"),
+        conversation = {"scope": scope, "commit": config["commit"], "model": model, "route": channel.get("route_fingerprint"),
                         "messages": response["conversation_messages"], "documents": source.documents if source else {}}
         save(conversation_path, conversation)
         save(path, result)

@@ -24,7 +24,7 @@ const words = {
   attention: "待处理",
   review: "待审核",
   rejected: "已打回",
-  delivered: "已交付",
+  delivered: "本地已归档",
   failed: "失败",
   cancelling: "正在取消",
   cancelled: "已取消",
@@ -103,6 +103,7 @@ let jobsByProject = new Map();
 let stateRead = null;
 let environmentRead = null;
 let environmentLoaded = false;
+const publishing = new Set();
 const route = () => location.hash.slice(1) || "overview";
 const nav = () => {
   const section = route().split("/")[0];
@@ -132,8 +133,9 @@ const statusGroups = [
   ["", "全部", null],
   ["active", "处理中", ["queued", "running", "waiting", "cancelling"]],
   ["issues", "需处理", ["attention", "failed", "rejected"]],
+  ["ready", "包已就绪", ["ready"]],
   ["review", "待审核", ["review"]],
-  ["delivered", "已交付", ["delivered"]],
+  ["delivered", "本地已归档", ["delivered"]],
   ["unstarted", "未开始", ["unstarted"]],
 ];
 const listViews = readListViews();
@@ -180,7 +182,7 @@ function matchesStatus(job, status) {
 function statusOptions(value) {
   const options = [
     ...statusGroups.map(([key, label]) => [key, label]),
-    ...Object.entries(words).filter(([key]) => !["device", "offline", "unauthorized", "review", "delivered", "unstarted"].includes(key)),
+    ...Object.entries(words).filter(([key]) => !["device", "offline", "unauthorized", "review", "ready", "delivered", "unstarted"].includes(key)),
   ];
   return options.map(([key, label]) =>
     `<option value="${key}"${key === value ? " selected" : ""}>${label}</option>`,
@@ -289,6 +291,7 @@ async function api(url, data, method = "POST") {
 function dialog(title, body) {
   $("#modal-title").textContent = title;
   mb.innerHTML = body + '<p class="error" role="alert" id="form-error"></p>';
+  updateDevicePlan();
   modal.showModal();
 }
 function availableDevices() {
@@ -322,8 +325,7 @@ function deviceOptions(chosen, { requireDevice = false } = {}) {
 function batchDeviceFields(id) {
   const options = availableDevices();
   if (options.length < 2) {
-    return field("采集设备", `<select id="${id}">${deviceOptions()}</select>`,
-      "同一设备上的应用依次采集。");
+    return field("采集设备", `<select id="${id}">${deviceOptions()}</select>`);
   }
   const defaultDevice = "avd:" + env.settings?.default_avd;
   return `<fieldset class="batch-devices"><legend>采集设备</legend>
@@ -336,6 +338,32 @@ function selectedBatchDevices(id) {
   const select = document.getElementById(id);
   return select ? { serial: select.value } : { serials: vals(id) };
 }
+function updateDevicePlan() {
+  const form = mb.querySelector("form");
+  if (!form) return;
+  const id = { "binding-form": "fusionSerial", "batch-form": "serial", "run-selected": "batchDevice", "resume-form": "serial" }[form.id];
+  if (!id) return;
+  const selection = selectedBatchDevices(id);
+  const devices = selection.serials || (selection.serial ? [selection.serial] : []);
+  const selectedAVD = env.settings?.dedicated_capture_avd;
+  const clean = selectedAVD && devices.includes("avd:" + selectedAVD);
+  const cta = form.querySelector("button.primary");
+  const resume = form.id === "resume-form";
+  const requireDevice = resume && form.querySelector("#serial").required;
+  if (!resume) {
+    const prefix = form.id === "binding-form" ? "分析并" : "排队";
+    cta.textContent = prefix + (devices.length ? "采集截图" : "准备截图包");
+  }
+  const status = form.querySelector(".device-plan") || document.createElement("p");
+  status.className = "hint device-plan";
+  status.setAttribute("role", "status");
+  status.textContent = !devices.length && !cta.disabled
+    ? requireDevice ? "请选择采集设备。" : "未选设备：只准备截图包，不会自动截图。包就绪后可在任务详情选择设备。"
+    : clean ? `专用模拟器 ${selectedAVD} 可能会卸载目标应用并清除其数据，再安装本批截图包。`
+      : devices.length > 1 ? `将依次分配到 ${devices.length} 台设备，同一台设备串行采集。` : "";
+  status.classList.toggle("device-warning", Boolean(clean));
+  if (!status.isConnected) (cta.closest(".dialog-actions") || cta).before(status);
+}
 function deviceList() {
   return (
     env.devices
@@ -346,6 +374,10 @@ function deviceList() {
       .join("") ||
     empty(env.error || "暂无设备。可连接 USB 调试手机或启动模拟器。")
   );
+}
+// In-progress previews and historical screenshots must never enter the approval set.
+function displayShots(job) {
+  return job?.state === "running" ? (job.progress_shots || []) : (job?.shots || []);
 }
 function jobRow(j) {
   return `<div class="row"><span class="tile">${icon("capture")}</span><div class="grow"><strong>${esc(j.name)}</strong><small>${esc(j.id)}</small></div>${tag(j.state)}${cancelButton(j)}${button("job:" + j.id, "查看", "link")}</div>`;
@@ -389,7 +421,7 @@ function projectContext(p, job) {
     values.push(["平台上线包名", job.platform.package_name]);
   if (job?.commit) values.push(["任务源码提交", job.commit]);
   return `<section class="card project-context"><div class="section-head"><h2>应用配置</h2><div class="actions">
-    ${p.fusion_id ? actionLink("#agent/" + p.id, "应用对话") : ""}${button(configAction, "编辑配置")}${button("launch:" + p.id, "新建任务", "primary")}</div></div>
+    ${p.fusion_id ? actionLink("#agent/" + p.id, "应用对话") : ""}${button(configAction, "编辑配置")}${button("launch:" + p.id, "新建任务", job ? "" : "primary")}</div></div>
     <dl class="project-fields">${values.map(([label, value]) => `<div><dt>${label}</dt><dd>${esc(value || "—")}</dd></div>`).join("")}</dl>
     <details ${jobs.length < 2 ? "" : 'class="project-history"'}><summary>任务历史 · ${jobs.length} 次</summary>
     ${jobs.map((j) => `<div class="row"><div class="grow"><a class="record-link" href="#jobs/${esc(j.id)}"${j.id === job?.id ? ' aria-current="page"' : ""}>${esc(jobTime(j.created))}</a><small>${esc(j.id)} · ${esc(j.note)}</small></div>${tag(j.state)}${j.id === job?.id ? "" : cancelButton(j)}</div>`).join("") || empty("这个应用还没有生产任务")}</details></section>`;
@@ -403,7 +435,7 @@ const stages = [
   ["device", "启动应用"],
   ["capture", "采集"],
   ["review", "审核"],
-  ["delivery", "交付"],
+  ["delivery", "归档与同步"],
 ];
 const stageName = (key) =>
   stages.find(([stage]) => stage === key)?.[1] || "任务";
@@ -411,21 +443,26 @@ function progressPanel(j) {
   const events = j.events || [];
   const current = events.at(-1);
   const { recovery, feishu } = j;
-  const previousValidation = /validation errors? for Recipe/i.test(
-    j.note || "",
-  );
-  const message = previousValidation
-    ? "截图方案未通过校验。模型返回了多个页面就绪标记，这批次可以重新分析。"
-    : j.note;
+  const message = j.note || current?.message || recovery?.message || "";
+  const diagnosis = recovery && ["failed", "attention", "waiting"].includes(j.state)
+    ? [stageName(recovery?.stage || current?.stage), recovery?.category,
+       recovery?.limit ? `自动重试 ${recovery.attempt} / ${recovery.limit}` : ""].filter(Boolean).join(" · ")
+    : "";
   const startupIssue = ["attention", "failed"].includes(j.state) && j.startup_issue &&
     !message?.includes(j.startup_issue) ? j.startup_issue : null;
   const retry =
     j.state === "waiting" && recovery?.retry_at
       ? `<div class="actions recovery-actions"><small>最早 ${esc(jobTime(recovery.retry_at))} 继续</small>${button("op:auto", "立即重试")}</div>`
       : "";
-  const continueCapture =
-    j.state === "ready" && j.built
-      ? `<div class="actions section-gap">${button("op:auto", "选择设备并继续采集", "primary")}</div>`
+  const retryable = ["failed", "cancelled", "attention"].includes(j.state);
+  const missing = j.state === "attention" && j.built && j.serial && j.device ? reviewState(j).missing : [];
+  const single = missing.length === 1 && missing[0];
+  const continueCapture = j.state === "ready" && j.built
+    ? `<div class="actions recovery-actions">${button("op:auto", "选择设备并继续采集", "primary")}</div>`
+    : retryable && !j.delivery_eligible
+      ? `<div class="actions recovery-actions">
+        ${single ? button("op:retake:" + single.id, "只补拍：" + esc(single.title), "primary") : ""}
+        ${button("op:auto", j.state === "cancelled" ? "重新排队" : j.built ? "检查并继续本批采集" : "重试当前任务", single ? "" : "primary")}</div>`
       : "";
   const notification = {
     queued: "已交给 LogoGen 飞书机器人",
@@ -462,21 +499,23 @@ function progressPanel(j) {
     .join("");
   return `<section class="card progress-card"><div class="section-head"><h2>生产进度</h2></div>
     <ol class="production-stages" aria-label="生产阶段">${phase}</ol>
+    ${diagnosis ? `<p class="hint">${esc(diagnosis)}</p>` : ""}
     <div class="note" role="status">${j.queue_position ? `队列第 ${j.queue_position} 位 · ` : ""}${esc(message)}${retry}</div>
+    ${diagnosis && recovery?.message && !message.includes(recovery.message) ? `<p class="hint">最近一次异常 · ${esc(recovery.message)}</p>` : ""}
     ${startupIssue ? `<p class="hint">首启验收现场 · ${esc(startupIssue)}</p>` : ""}
     ${continueCapture}
     ${notification ? `<p class="hint">${esc([notification, decision].filter(Boolean).join(" · "))}</p>` : ""}
-    <details id="production-events" open><summary>生产日志${events.length ? ` · ${events.length} 条` : ""}</summary>
+    <details id="production-events" ${activeJob(j) ? "open" : ""}><summary>生产日志${events.length ? ` · ${events.length} 条` : ""}</summary>
     ${timeline ? `<ol class="production-log">${timeline}</ol>` : empty("该历史批次仅保存了最后一次状态。")}</details>
     ${j.has_build_log ? `<details id="build-output"><summary>Flutter / Gradle 输出</summary><pre class="build-output">${esc(j.build_log)}</pre><div class="actions section-gap">${actionLink(path(j.id, "build.log"), "下载完整构建日志", { glyph: "download" })}</div></details>` : ""}
     </section>`;
 }
 function dashboard(latest) {
   const hero = latest
-    ? `<div class="kicker">最近生产任务</div><h2>${esc(latest.name)}</h2><p>${esc(words[latest.state])} · ${latest.shots.length} / ${latest.targets.length} 个功能已采集</p>${button("job:" + latest.id, `查看本次产出 ${icon("arrow")}`, "accent")}`
-    : `<div class="kicker">采集流水线</div><h2>接入第一个应用</h2><p>从本地仓库或 APK 开始，配置截图目标。</p>${button("project", `接入应用 ${icon("arrow")}`, "accent")}`;
+    ? `<div class="kicker">最近生产任务</div><h2>${esc(latest.name)}</h2><p>${esc(words[latest.state])} · ${displayShots(latest).length} / ${(latest.delivery_targets || latest.targets).length} 张${latest.state === "running" ? "采集预览" : "本批截图"}</p>${button("job:" + latest.id, `查看本次产出 ${icon("arrow")}`, "accent")}`
+    : `<div class="kicker">采集流水线</div><h2>接入第一个白包</h2><p>从平台选择白包，或接入本地 Flutter 源码仓库。</p><div class="actions">${actionLink("#fusion", "选择平台白包", { glyph: "arrow", style: "accent" })}${button("project", "接入本地应用")}</div></div>`;
   const films =
-    (latest?.shots || [])
+    displayShots(latest)
       .slice(0, 4)
       .map(
         (s) =>
@@ -493,7 +532,7 @@ function dashboard(latest) {
     ],
     [
       "assets",
-      "已交付批次",
+      "本地归档批次",
       state.jobs.filter((j) => j.state === "delivered").length,
     ],
   ];
@@ -512,7 +551,7 @@ function renderList() {
   if (section === "assets") {
     updateHTML(container, state.jobs.filter((job) => job.state === "delivered" &&
       `${job.name} ${job.id}`.toLowerCase().includes(query)).map(jobRow).join("") ||
-      empty("通过审核的素材包会出现在这里。"));
+      empty("人工审核并归档后，素材包会出现在这里。"));
     return;
   }
   const entries = state.projects.filter((project) =>
@@ -534,7 +573,7 @@ function listPage(section) {
     head(names[section], actions) +
     (projects
       ? `<section class="card collection">${listControls(section, "搜索应用或任务编号")}${tools}<div class="pagination" data-list-pagination="${section}"></div><div id="rows"></div><div class="pagination pagination-bottom" data-list-pagination="${section}"></div></section>`
-      : `<section class="card"><div class="filters"><input class="search" id="search" type="search" aria-label="搜索应用或批次" placeholder="搜索应用或批次" value="${esc(listViews.assets.search)}"></div><div id="rows"></div></section>`);
+      : `<section class="card"><p class="hint">这里列出本地已归档的批次。打开详情查看 LogoGen 同步及回读校验结果。</p><div class="filters"><input class="search" id="search" type="search" aria-label="搜索应用或批次" placeholder="搜索应用或批次" value="${esc(listViews.assets.search)}"></div><div id="rows"></div></section>`);
   renderList();
 }
 function environment() {
@@ -579,7 +618,7 @@ function environment() {
   );
   content.insertAdjacentHTML("beforeend",
     `<section class="card section-gap"><div class="section-head"><h2>设备应用清理</h2>${button("scanCleanup", "扫描可卸载应用")}</div>
-    <p class="hint">交付后次日 09:00 按设备发送飞书提醒。也可在这里选择应用卸载。</p>
+    <p class="hint">归档后次日 09:00 按设备发送飞书提醒。也可在这里选择应用卸载。</p>
     <div id="cleanup-records" aria-live="polite"></div></section>`);
   loadCleanupRecords().catch((error) => {
     const records = $("#cleanup-records");
@@ -636,46 +675,143 @@ function cleanupDialog(items) {
   dialog("确认卸载设备应用", items.length
     ? `<form id="cleanup-form"><p class="hint">卸载会移除设备上的应用及其本机数据。</p>${rows}
       <div class="actions dialog-actions"><button class="primary">确认卸载所选应用</button></div></form>`
-    : empty("在线设备没有找到可清理的已交付应用"));
+    : empty("在线设备没有找到可清理的已归档应用"));
 }
+function reviewState(job) {
+  const ids = job.delivery_targets || job.targets.map((target) => target.id);
+  const targets = ids.map((id) => job.targets.find((target) => target.id === id) || { id, title: id });
+  const current = job.shots.filter((shot) => ids.includes(shot.target));
+  const missing = targets.filter((target) => !current.some((shot) => shot.target === target.id));
+  const chosen = current.filter((shot) => selected.has(shot.file));
+  const hashes = current.map((shot) => shot.sha256).filter(Boolean);
+  const picked = new Map(chosen.map((shot) => [shot.target, shot.file]));
+  const files = ids.map((id) => picked.get(id));
+  const reviewable = ["review", "attention"].includes(job.state);
+  let reason = "";
+  if (![4, 5].includes(ids.length) || new Set(ids).size !== ids.length)
+    reason = "截图计划需有 4～5 个不同目标，请先核对计划。";
+  else if (missing.length)
+    reason = "待补拍：" + missing.map((t) => t.title).join("、");
+  else if (new Set(hashes).size !== hashes.length)
+    reason = "不同目标出现相同截图，请核对页面并补拍重复项。";
+  else if (!job.delivery_eligible)
+    reason = "本批未通过归档校验，请检查生产进度和截图计划。";
+  else if (picked.size !== chosen.length || new Set(chosen.map((shot) => shot.file)).size !== chosen.length)
+    reason = "同一目标只能选一张，不同目标不能共用一张图。";
+  else if (picked.size !== targets.length)
+    reason = "请核对并勾选：" + targets.filter((t) => !picked.has(t.id)).map((t) => t.title).join("、");
+  return { targets, current, missing, reviewable, files,
+    canDeliver: reviewable && !reason,
+    status: `已选 ${picked.size} / ${ids.length} · ${reason || "已选齐，请确认每张图的页面和内容正确。"}` };
+}
+
+function updateReviewSelection() {
+  selected = new Set(vals("shot"));
+  const status = $("#approval-status");
+  if (!status || !detail) return;
+  const review = reviewState(detail);
+  status.textContent = review.status;
+  $("#approve-delivery").disabled = !review.canDeliver;
+}
+
+function archiveStatus(job) {
+  if (job.state !== "delivered") return "";
+  if (job.legacy_archive)
+    return '<section class="card section-gap archive-status"><h2>历史归档 · 只读</h2><p class="hint">旧批次没有当前执行凭证，可查看和下载，不可重新同步。</p></section>';
+  if (!job.shots.length || reviewState(job).missing.length)
+    return '<section class="card section-gap archive-status"><h2>归档校验不完整</h2><p class="error">请检查本地材料和执行凭证，暂不能同步。</p></section>';
+  if (!job.platform) return "";
+  const receipt = job.handoff;
+  const verified = receipt?.status === "verified";
+  const conflict = receipt?.status === "conflict";
+  const heading = verified ? "LogoGen 已同步并校验" : conflict ? "LogoGen 有旧图，等待确认" : "LogoGen 未完成同步";
+  const message = verified
+    ? `已回读校验 ${receipt.verified_images} 张截图。`
+    : conflict ? "本批素材已在本地归档，平台旧图尚未替换。" : receipt?.message || "本地素材已归档，可单独同步到 LogoGen。";
+  return `<section class="card section-gap archive-status"><div class="section-head"><h2>${heading}</h2>
+    ${verified ? "" : button("sync", conflict ? "核对并处理旧图" : "重试同步 LogoGen", "primary")}</div>
+    <p class="hint">${esc(message)}</p>${receipt?.directory ? `<div class="path">${esc(receipt.directory)}</div>` : ""}</section>`;
+}
+
+function reviewPanel(job) {
+  const { targets, current, missing, reviewable, canDeliver, status } = reviewState(job);
+  const readOnly = job.state === "running" || job.state === "delivered";
+  const observations = displayShots(job);
+  if (readOnly && observations.length) {
+    const running = job.state === "running";
+    const gallery = observations.map((shot) =>
+      `<div class="shot">${previewThumbnail(path(job.id, shot.file) + "?v=" + encodeURIComponent(shot.sha256 || ""), shot.title)}
+        <strong>${esc(shot.title)}</strong><small>${esc(shot.width)} × ${esc(shot.height)}</small></div>`).join("");
+    return `<section class="card section-gap review-panel"><div class="section-head">
+      <h2>${running ? "采集中 · 仅供预览" : "已归档截图"}</h2><span>${observations.length} 张</span></div>
+      <div class="gallery review-gallery">${gallery}</div></section>`;
+  }
+  if (job.state === "delivered") return "";
+  const rejected = job.state === "rejected";
+  const editable = job.built && !activeJob(job);
+  const canRetake = editable && job.serial && targets.length;
+  const canSingle = editable && reviewable && job.serial && job.device;
+  const previous = (job.previous_shots || []).map((shot) =>
+    `<div class="shot">${previewThumbnail(path(job.id, shot.file), shot.title)}<small>${esc(shot.title)}</small></div>`).join("");
+  if (!rejected && !current.length && !previous && !reviewable) return "";
+  const gallery = targets.map((target, i) => {
+    const shots = current.filter((shot) => shot.target === target.id);
+    const retake = canSingle ? `<button type="button" class="link" data-act="op:retake:${esc(target.id)}" aria-label="只补拍 ${esc(target.title)}">只补拍此页</button>` : "";
+    if (!shots.length) {
+      if (!reviewable) return "";
+      return `<div class="shot missing-shot"><div class="missing-preview"><span>第 ${i + 1} 页</span><strong>待补拍</strong></div>
+        <strong>${esc(target.title)}</strong><small class="mono">${esc(target.id)}</small>${retake}</div>`;
+    }
+    return shots.map((shot) => `<div class="shot">${previewThumbnail(path(job.id, shot.file) + "?v=" + encodeURIComponent(shot.sha256 || ""), target.title, reviewable ? shot.file : "")}
+      ${reviewable ? `<label class="check"><input type="checkbox" name="shot" value="${esc(shot.file)}"${selected.has(shot.file) ? " checked" : ""}>${esc(target.title)}</label>` : `<strong>${esc(target.title)}</strong>`}
+      <small>${esc(shot.width)} × ${esc(shot.height)}</small>${retake}</div>`).join("");
+  }).join("");
+  const otherActions = [
+    canRetake && button("screenshot-review:revise", "调整计划并重拍整组"),
+    canRetake && button("screenshot-review:retake", "按原计划重拍整组"),
+    canRetake && !rejected && button("op:switch-device", "换设备重新采集"),
+    reviewable && current.length && button("screenshot-review:reject", "打回整组", "quiet"),
+  ].filter(Boolean).join("");
+  return `<section class="card section-gap review-panel"><div class="section-head">
+    <h2>${reviewable ? "截图审核" : "本批截图"}</h2>
+    <span>当前覆盖 ${targets.length - missing.length} / ${targets.length} 页</span></div>
+    ${gallery ? `<div class="gallery review-gallery">${gallery}</div>` : empty(rejected ? "本批截图已打回，可以调整计划或按原计划重拍。" : "当前尚无可用截图。")}
+    ${job.screenshot_review?.note ? `<p class="hint section-gap">审核意见 · ${esc(job.screenshot_review.note)}</p>` : ""}
+    ${reviewable ? `<div class="review-confirm">
+      <p role="status" id="approval-status">${esc(status)}</p>
+      <button type="button" class="primary" data-act="deliver" id="approve-delivery" aria-describedby="approval-status"${canDeliver ? "" : " disabled"}>${job.platform ? "确认归档并同步 LogoGen" : "确认并归档"}</button>
+    </div>` : ""}
+    ${otherActions ? `<details id="whole-batch" ${rejected ? "open" : ""}><summary>整组操作</summary><div class="actions">${otherActions}</div></details>` : ""}
+    ${previous ? `<details id="previous-shots"><summary>历史截图 · 仅供对照，不可归档</summary><div class="gallery">${previous}</div></details>` : ""}</section>`;
+}
+
 function jobPage(j, project) {
+  const sameJob = detail?.id === j.id && ["attention", "review"].includes(j.state);
+  const identity = (shot) => JSON.stringify([shot.file, shot.target, shot.sha256, shot.checkpoint, shot.review_revision]);
+  const prior = new Set(sameJob ? detail.shots.filter((s) => selected.has(s.file)).map(identity) : []);
+  selected = new Set(j.shots.filter((s) => prior.has(identity(s))).map((s) => s.file));
   detail = j;
   const busy = activeJob(j),
     done = j.state === "delivered";
-  const gallery = j.shots
-    .map(
-      (s) =>
-        `<div class="shot">${previewThumbnail(path(j.id, s.file), s.title, done ? "" : s.file)}<label class="check">${done ? "" : `<input type="checkbox" name="shot" value="${esc(s.file)}" ${selected.has(s.file) ? "checked" : ""}>`}${esc(s.title)}</label><small>${s.width} × ${s.height}</small></div>`,
-    )
-    .join("");
-  const reviewable = ["review", "attention"].includes(j.state);
-  const canRetake = j.built && j.serial && !busy && !done;
-  const reviewActions = [
-    reviewable && j.shots.length >= 4 && button("deliver", "确认选图并交付", "primary"),
-    reviewable && j.shots.length > 0 && button("screenshot-review:reject", "打回截图"),
-    canRetake && j.targets.length > 0 && button("screenshot-review:revise", "调整计划并重拍"),
-    canRetake && j.targets.length > 0 && button("screenshot-review:retake", "按原计划重拍", "quiet"),
-  ].filter(Boolean).join("");
-  const previous = (j.previous_shots || []).map((s) =>
-    `<div class="shot">${previewThumbnail(path(j.id, s.file), s.title)}<small>${esc(s.title)}</small></div>`).join("");
   content.innerHTML =
     head(
       esc(j.name),
       tag(j.state),
-      `批次 ${esc(j.id)} · ${esc(j.commit?.slice(0, 9) || "APK 输入")}`,
+      `批次 ${esc(j.id)} · ${esc(j.commit?.slice(0, 9) || (j.platform || project?.mode === "source" ? "源码版本待确认" : "APK 输入"))}`,
     ) +
-    `<div class="actions detail-actions">${backToProjects()}${cancelButton(j)}${done ? actionLink(path(j.id, "store-assets.zip"), "下载素材包", { glyph: "download", style: "primary" }) : ""}</div>
- <div id="live-progress" class="section-gap">${progressPanel(j)}</div>
- ${project ? `<div class="section-gap">${projectContext(project, j)}</div>` : ""}
- <section class="card section-gap"><div class="section-head"><h2>截图审核</h2>${j.targets.length ? `<span>${j.shots.length} / ${j.targets.length} 个功能</span>` : ""}</div>
- ${gallery ? `<div class="gallery">${gallery}</div>` : empty(j.state === "rejected" ? "本批截图已打回，可以调整计划或按原计划重拍。" : "候选图将在采集后显示。")}
- ${j.screenshot_review?.note ? `<p class="hint section-gap">审核意见 · ${esc(j.screenshot_review.note)}</p>` : ""}
- ${reviewActions ? `<div class="actions section-gap">${reviewActions}</div>` : ""}
- ${previous ? `<details id="previous-shots"><summary>查看上一轮截图</summary><div class="gallery">${previous}</div></details>` : ""}</section>
- <div class="split section-gap"><section class="card"><h2>截图计划</h2><p class="hint">${esc(j.summary)}</p>
- ${j.targets.map((t) => `<div class="row"><div class="grow"><strong>${esc(t.title)}</strong><small>${esc(t.evidence || "人工指定目标")}</small></div>${!done && !busy && j.built && j.state !== "rejected" ? button("op:" + t.id, "补拍", "link") : ""}</div>`).join("")}
- ${!done && !busy && j.state !== "rejected" ? `<div class="actions">${["review", "ready"].includes(j.state) && j.built ? "" : button("op:auto", j.state === "cancelled" ? "重新排队" : j.built ? "继续采集" : "重试任务")}${j.built ? button("op:install", "安装并手动采集") : ""}</div>` : ""}</section>
- <section class="card"><h2>本地归档</h2><p class="hint">任务目录</p><div class="path">${esc(j.path)}</div>${j.dirty ? '<p class="hint">构建使用 Git HEAD，排队时工作区有未提交修改。</p>' : ""}${j.built ? `<div class="actions section-gap">${archiveFiles.map(([file, label]) => actionLink(path(j.id, file), label, { glyph: "download" })).join("")}</div>` : ""}</section></div>`;
+    `<div class="actions detail-actions">${backToProjects()}${cancelButton(j)}${done && j.shots.length ? actionLink(path(j.id, "store-assets.zip"), "下载素材包", { glyph: "download", style: "primary" }) : ""}</div>
+  ${archiveStatus(j)}
+  <div id="live-progress" class="section-gap">${progressPanel(j)}</div>
+  ${reviewPanel(j)}
+  <div class="split section-gap"><section class="card"><h2>截图计划</h2><p class="hint">${esc(j.summary)}</p>
+  ${j.targets.map((t) => `<div class="row"><div class="grow"><strong>${esc(t.title)}</strong><small>${esc(t.evidence || "人工指定目标")}</small></div></div>`).join("")}
+  ${!done && !busy && j.state !== "rejected" && j.built ? `<div class="actions">${button("op:install", "只安装并启动应用")}</div>` : ""}</section>
+ <section class="card"><h2>任务文件</h2><p class="hint">任务目录</p><div class="path">${esc(j.path)}</div>${j.dirty ? '<p class="hint">构建使用 Git HEAD，排队时工作区有未提交修改。</p>' : ""}<div class="actions section-gap">
+   ${j.built ? archiveFiles.map(([file, label]) => actionLink(path(j.id, file), label, { glyph: "download" })).join("") : ""}
+   ${j.execution_contract ? actionLink(path(j.id, "execution_contract.json"), "实际执行清单", { glyph: "download" }) : ""}
+   ${j.has_execution_diff ? actionLink(path(j.id, "execution-diff.json"), "执行差异记录", { glyph: "download" }) : ""}
+  </div></section></div>
+  ${project ? `<div class="section-gap">${projectContext(project, j)}</div>` : ""}`;
   if (j.source_images?.length) {
     const previews = j.source_images
       .map((n) => {
@@ -694,21 +830,24 @@ function jobPage(j, project) {
   }
 
   if (j.platform) {
-    const a = j.analysis,
-      h = j.handoff;
+    const a = j.analysis;
+    const warnings = Array.isArray(a?.validation_warnings) ? a.validation_warnings : [];
     const model = a
-      ? `<h3>${esc(a.model)}</h3><p>${esc(a.profile.positioning)}</p><p class="hint">${esc(a.document_source)} · ${esc(a.commit.slice(0, 10))}</p><details><summary>功能与源码依据</summary>${a.profile.features.map((f) => `<div class="row"><div class="grow"><strong>${esc(f.name)}</strong><small>${esc(f.evidence)}</small></div></div>`).join("")}</details><h3>演示数据与临时注入</h3><p>${esc(a.injection.reason)}</p>${(a.injection.resources || []).map((r) => `<p class="path">${esc(r.kind)} · ${esc(r.name)}</p>`).join("")}`
+      ? `<h3>${esc(a.model)}</h3><p>${esc(a.profile?.positioning)}</p><p class="hint">${esc(a.document_source)} · ${esc(a.commit?.slice(0, 10))}</p>
+        ${warnings.length ? `<details><summary>方案校验提示 · ${warnings.length} 条</summary>${warnings.map((warning) => `<p class="hint">${esc(warning)}</p>`).join("")}</details>` : ""}
+        <details><summary>功能与源码依据</summary>${(a.profile?.features || []).map((f) => `<div class="row"><div class="grow"><strong>${esc(f.name)}</strong><small>${esc(f.evidence)}</small></div></div>`).join("")}</details>
+        <h3>演示数据与临时注入</h3><p>${esc(a.injection?.reason)}</p>${(a.injection?.resources || []).map((r) => `<p class="path">${esc(r.kind)} · ${esc(r.name)}</p>`).join("")}`
       : '<p class="hint">模型分析成功后显示画像、源码依据和注入清单。</p>';
     content.insertAdjacentHTML(
       "beforeend",
-      `<section class="card section-gap"><div class="section-head"><h2>平台生产记录</h2><small>${esc(j.platform.app_name)} · ${esc(j.platform.code || j.platform.feishu_record_id)}${j.whitepack_batch ? " · " + esc(j.whitepack_batch) : ""}</small></div>${model}${(j.assets?.images || []).map((im) => `<p class="hint">${esc(im.name)} · ${esc(im.provider)} / ${esc(im.model)}</p>`).join("")}<h3 class="section-gap">平台入库</h3><p class="hint">${esc(h?.status === "verified" ? "已回读校验 " + h.verified_images + " 张截图" : h?.status === "conflict" ? "已归档，等待确认是否替换 LogoGen 截图。" : h?.message || "审核选图后写入 LogoGen 应用素材目录。")}</p>${h?.directory ? `<div class="path">${esc(h.directory)}</div>` : ""}${done && h?.status !== "verified" ? button("sync", h?.status === "conflict" ? "处理截图冲突" : "重试平台入库") : ""}</section>`,
+      `<section class="card section-gap"><div class="section-head"><h2>平台生产记录</h2><small>${esc(j.platform.app_name)} · ${esc(j.platform.code || j.platform.feishu_record_id)}${j.whitepack_batch ? " · " + esc(j.whitepack_batch) : ""}</small></div>${model}${(j.assets?.images || []).map((im) => `<p class="hint">${esc(im.name)} · ${esc(im.provider)} / ${esc(im.model)}</p>`).join("")}</section>`,
     );
   }
 }
 function screenshotReviewDialog(job, decision) {
   const revise = decision === "revise";
   const useModel = Boolean(job.platform && job.analysis);
-  const title = { reject: "打回截图", revise: "调整计划并重拍", retake: "按原计划重拍" }[decision];
+  const title = { reject: "打回整组截图", revise: "调整计划并重拍整组", retake: "按原计划重拍整组" }[decision];
   const hint = decision === "reject" ? "打回会撤下本轮候选图。你仍可在上一轮截图中查看。"
     : revise && useModel ? "填写调整要求让模型修订计划，或直接编辑配方。提交后重新拍摄全部目标。"
       : "提交后重新拍摄全部目标。上一轮截图仍可查看。";
@@ -764,7 +903,7 @@ function movePreview(offset) {
 function showDeliveryResult(job, handoff) {
   if (handoff?.status !== "conflict") {
     toast(
-      handoff?.status === "verified" ? "截图已交付到 LogoGen" : "素材包已归档",
+      handoff?.status === "verified" ? "已回读校验 LogoGen 截图" : handoff?.status === "failed" ? "已在本地归档，LogoGen 同步失败" : "素材包已归档",
     );
     return;
   }
@@ -833,15 +972,16 @@ previewSelection.addEventListener("change", () => {
     `input[name="shot"][value="${CSS.escape(previewFile)}"]`,
   );
   if (checkbox) checkbox.checked = previewSelection.checked;
-  selected = new Set(vals("shot"));
+  updateReviewSelection();
 });
 
 function renderJob(j, project, poll) {
-  const controls = ["production-events", "build-output", "previous-shots"];
+  const controls = ["production-events", "build-output", "previous-shots", "whole-batch"];
   const open = controls.map((id) => $("#" + id)?.open);
   const log = $(".production-log");
   const tail = $(".build-output");
   const same = detail?.id === j.id;
+  const justStopped = same && activeJob(detail) && !activeJob(j);
   const followsLatest =
     !log || log.scrollHeight - log.scrollTop - log.clientHeight < 8;
   const rendered = (data) => {
@@ -855,6 +995,7 @@ function renderJob(j, project, poll) {
   } else jobPage(j, project);
   if (same) {
     controls.forEach((id, i) => {
+      if (id === "production-events" && justStopped) return;
       if (open[i] !== undefined && $("#" + id)) $("#" + id).open = open[i];
     });
     if (log && $(".production-log"))
@@ -1314,7 +1455,7 @@ function showFusion() {
   if (opening) {
     content.innerHTML =
       head("平台生产", button("reloadFusion", "刷新平台")) +
-      `<section class="card model-panel"><h2>平台模型</h2><div class="models" id="fusionModels"></div></section><section class="card collection section-gap"><div class="section-head"><h2>白包应用</h2><small id="fusionSummary" role="status"></small></div><div class="filters"><select id="whiteBatch" aria-label="筛选白包批次"></select>${button("manageBatches", "批次管理")}</div>${listControls("fusion", "搜索应用、编号或包名")}<div class="actions collection-tools">${button("selectMatches", "选择全部筛选结果")}${button("batchFusion", "接入所选")}${button("runSelected", "所选加入生产队列", "primary")}<small id="fusionChosen"></small></div><div class="pagination" data-list-pagination="fusion"></div><div id="fusionRows"></div><div class="pagination pagination-bottom" data-list-pagination="fusion"></div></section>`;
+      `<details class="card model-panel" id="model-settings"><summary id="model-summary">平台模型配置</summary><div class="models" id="fusionModels"></div></details><section class="card collection section-gap"><div class="section-head"><h2>白包应用</h2><small id="fusionSummary" role="status"></small></div><div class="filters"><select id="whiteBatch" aria-label="筛选白包批次"></select>${button("manageBatches", "批次管理")}</div>${listControls("fusion", "搜索应用、编号或包名")}<div class="actions collection-tools">${button("selectMatches", "选择全部筛选结果")}${button("clearMatches", "清空选择", "link")}${button("batchFusion", "只接入不排队")}${button("runSelected", "为所选应用创建任务", "primary")}<small id="fusionChosen"></small></div><div class="pagination" data-list-pagination="fusion"></div><div id="fusionRows"></div><div class="pagination pagination-bottom" data-list-pagination="fusion"></div></section>`;
   }
   const scopes = c.batch_scopes || [];
   if (!catalogError) {
@@ -1357,6 +1498,9 @@ function showFusion() {
     .join(" · ");
   if ($("#fusionSummary").textContent !== summary)
     $("#fusionSummary").textContent = summary;
+  const offline = c.channels.filter((m) => !m.ready).length;
+  $("#model-summary").textContent = c.settings_error ? "平台模型配置读取失败，展开查看" :
+    offline ? `平台模型配置 · ${offline} 个渠道未就绪` : "平台模型配置";
   updateHTML(
     $("#fusionModels"),
     c.images
@@ -1443,9 +1587,13 @@ function fusionRows(q) {
     container
       .querySelector(`.fusion-choice[value="${CSS.escape(focusedChoice)}"]`)
       ?.focus({ preventScroll: true });
+  updateFusionSelection();
+}
+function updateFusionSelection() {
   const summary = "已选 " + selectedPlatform.size + " 项";
-  if ($("#fusionChosen").textContent !== summary)
-    $("#fusionChosen").textContent = summary;
+  if ($("#fusionChosen").textContent !== summary) $("#fusionChosen").textContent = summary;
+  for (const control of ["batchFusion", "runSelected", "clearMatches"])
+    $(`[data-act="${control}"]`).disabled = !selectedPlatform.size;
 }
 async function bindingForm(record) {
   if (!environmentLoaded) {
@@ -1456,8 +1604,8 @@ async function bindingForm(record) {
   const project = state.projects.find((p) => p.fusion_id === record),
     row = platformCatalog?.rows.find((r) => r.feishu_record_id === record);
   dialog(
-    esc(row?.app_name || project?.name || "平台应用"),
-    `<form id="binding-form" data-record="${esc(record)}">${field("本地 Flutter 目录", input("fusionSource", project?.source_override, 'placeholder="优先使用平台绑定的仓库"'), "仅在平台路径缺失或仓库含多个应用时填写。")}${env.flutter_version ? `<p class="hint">构建使用 Flutter ${esc(env.flutter_version)}。</p>` : ""}${field("本次设备", `<select id="fusionSerial">${deviceOptions()}</select>`)}<div class="actions dialog-actions"><button type="submit" data-mode="save">仅保存配置</button><button type="submit" class="primary" data-mode="run">分析并开始生产</button></div></form>`,
+    row?.app_name || project?.name || "平台应用",
+    `<form id="binding-form" data-record="${esc(record)}">${field("本地 Flutter 目录", input("fusionSource", project?.source_override, 'placeholder="优先使用平台绑定的仓库"'), "仅在平台路径缺失或仓库含多个应用时填写。")}${env.flutter_version ? `<p class="hint">构建使用 Flutter ${esc(env.flutter_version)}。</p>` : ""}${field("本次设备", `<select id="fusionSerial">${deviceOptions()}</select>`)}<div class="actions dialog-actions"><button type="submit" data-mode="save">仅保存配置</button><button type="submit" class="primary" data-mode="run">分析并准备截图包</button></div></form>`,
   );
 }
 function projectForm(p) {
@@ -1511,8 +1659,33 @@ const vals = (name) =>
     document.querySelectorAll(`input[name="${name}"]:checked`),
     (el) => el.value,
   );
+async function showQueueResults(ids, issues = []) {
+  // Creating a task may record a preflight failure without ever queueing the job.
+  let refreshed = true;
+  try { await refresh(); } catch { refreshed = false; }
+  const byId = new Map(state.jobs.map((job) => [job.id, job]));
+  const failed = ids.filter((id) => byId.get(id)?.state === "failed").length;
+  const rows = ids.map((id) => {
+    const job = byId.get(id);
+    const description = job?.state === "failed" ? job.note : id;
+    return `<div class="row"><div class="grow"><a class="record-link" href="#jobs/${esc(id)}">${esc(job?.name || id)}</a>
+      <small>${esc(description)}</small></div>${job ? tag(job.state) : "状态待刷新"}</div>`;
+  });
+  const errors = issues.map(({ record, name, message }) =>
+    `<div class="row"><div class="grow"><strong>${esc(name)}</strong><small class="error">${esc(message)}</small></div>
+    ${button("bind:" + record, "核对接入配置", "link")}</div>`);
+  dialog("本次任务", `<p>已创建 ${ids.length} 个任务${failed ? `，其中 ${failed} 个已失败` : ""}。</p>
+    ${!refreshed ? '<p class="error">状态读取失败，已创建的任务请勿重复提交。</p>' : ""}
+    ${issues.length ? `<p class="hint">另有 ${issues.length} 个应用未接入，已保留勾选，修正后可单独重试。</p>${errors.join("")}` : ""}
+    <div id="queue-results">${rows.join("")}</div>`);
+  $("#queue-results").onclick = (event) => { if (event.target.closest("a")) modal.close(); };
+}
+
 async function action(a) {
-  const [cmd, key] = a.split(":");
+  const [cmd, ...parts] = a.split(":");
+  const key = parts.join(":");
+  if (publishing.has(detail?.id) && ["op", "screenshot-review", "deliver", "sync"].includes(cmd))
+    throw Error("正在处理归档或同步，请勿重复操作。");
   if (cmd === "scanCleanup") {
     const { candidates } = await api("/api/cleanup/scan", {});
     cleanupDialog(candidates);
@@ -1538,6 +1711,11 @@ async function action(a) {
       if (section === "fusion") selectedPlatform.clear();
       updateListView(section, { status: value });
     }
+    return;
+  }
+  if (cmd === "clearMatches") {
+    selectedPlatform.clear();
+    fusionRows($("#fusionSearch").value);
     return;
   }
   if (cmd === "selectMatches") {
@@ -1602,7 +1780,7 @@ async function action(a) {
     }
     dialog(
       "批次生产",
-      `<form id="run-selected"><p class="hint">${esc(selectedBatchLabel())} · ${selectedPlatform.size} 个所选应用</p>${batchDeviceFields("batchDevice")}<button class="primary">接入并排队</button></form>`,
+      `<form id="run-selected"><p class="hint">${esc(selectedBatchLabel())} · ${selectedPlatform.size} 个所选应用</p>${batchDeviceFields("batchDevice")}<p class="hint" id="queue-progress" role="status"></p><button class="primary">排队准备截图包</button></form>`,
     );
     return;
   }
@@ -1634,11 +1812,14 @@ async function action(a) {
         );
       }
     }
-    progress.textContent = "接入完成，可在「新建任务」中多选应用入队。";
+    progress.textContent = `已处理 ${keys.length} 项，接入失败 ${keys.filter((id) => selectedPlatform.has(id)).length} 项。本次仅接入，未创建任务。`;
     await refresh();
     return;
   }
-  if (cmd === "bind") return bindingForm(key);
+  if (cmd === "bind") {
+    if (modal.open) modal.close();
+    return bindingForm(key);
+  }
   if (cmd === "keep-screenshots") {
     modal.close();
     return;
@@ -1646,9 +1827,7 @@ async function action(a) {
   if (cmd === "screenshot-review") return screenshotReviewDialog(detail, key);
   if (cmd === "sync") {
     const job = detail.id;
-    const handoff = await api("/api/jobs/" + job + "/sync", {});
-    await refresh();
-    showDeliveryResult(job, handoff);
+    await deliverOrSync(job, true);
     return;
   }
   if (cmd === "project") return projectForm();
@@ -1710,46 +1889,73 @@ async function action(a) {
   }
   if (cmd === "op") {
     const job = detail;
+    const retake = key.startsWith("retake:");
+    const target = retake && job.targets.find((item) => item.id === key.slice(7));
+    if (retake && (!target || !job.serial || !job.device)) throw Error("本批尚未确认设备和目标，请先继续采集。");
     const continuing = key === "auto" && job.state === "ready" && job.built;
-    if (continuing || !environmentLoaded) {
-      const view = route();
-      await loadEnvironment();
-      if (view !== route() || detail?.id !== job.id || (continuing && detail.state !== "ready") || modal.open) return;
-    }
+    const changeDevice = key === "switch-device";
     const requireDevice = continuing || key !== "auto";
-    const hint = continuing
-      ? "使用本批次的截图包，按截图计划执行采集。"
-      : key === "auto"
-        ? "工作站会检查已有产物，再继续尚未完成的阶段。"
-        : key === "install"
-          ? "工作站会安装并启动应用。"
-          : "配方完整时会从首页走到目标页。只有目标名称时，请先在设备打开目标页。";
-    const hasDevice = env.avds?.profiles?.length || env.devices.some((device) => device.state === "device");
-    dialog(
-      continuing
-        ? "选择设备并继续采集"
-        : key === "auto"
-        ? "重试并继续任务"
-        : key === "install"
-          ? "安装并启动应用"
-          : "补拍此目标",
-      `<form id="resume-form" data-job="${esc(job.id)}" data-op="${esc(key)}">
-        ${field("采集设备", `<select id="serial"${requireDevice ? " required" : ""}>${deviceOptions(requireDevice ? job.serial || undefined : job.serial, { requireDevice })}</select>`, hint)}
-        ${requireDevice && !hasDevice ? '<p class="hint">暂未发现采集设备。连接 ADB 设备或配置模拟器后，请重新打开此窗口。</p>' : ""}
-        <div class="actions dialog-actions"><button class="primary"${requireDevice && !hasDevice ? " disabled" : ""}>${continuing ? "开始采集" : "执行"}</button></div>
-      </form>`,
-    );
+    const view = route();
+    await loadEnvironment();
+    if (view !== route() || detail?.id !== job.id || detail.state !== job.state || modal.open) return;
+    const hint = retake
+      ? "只更新此页。配方完整时自动走到该页；仅有标题时，请先在原设备打开目标页面。更换设备或采集环境需整组重跑。"
+      : changeDevice ? "更换设备将重新采集整组截图，旧设备的截图不能混用。"
+        : continuing ? "使用本批次的截图包，按截图计划执行采集。"
+          : key === "install" ? "安装并启动应用后，需打开目标页并逐页补拍。"
+            : "检查已有产物，继续未完成的阶段。更换设备需重新采集整组截图。";
+    const title = retake ? "只补拍：" + target.title : changeDevice ? "更换设备并重新采集"
+      : continuing ? "选择设备并继续采集" : key === "install" ? "安装并启动应用" : "重试并继续任务";
+    const options = retake
+      ? `<option value="${esc(job.serial)}" selected>${esc(job.serial)} · 本批原设备</option>`
+      : deviceOptions(changeDevice ? "" : requireDevice ? job.serial || undefined : job.serial, { requireDevice });
+    const unavailable = requireDevice && !retake && !availableDevices().some(([value]) => !changeDevice || value !== job.serial);
+    dialog(title, `<form id="resume-form" data-job="${esc(job.id)}" data-op="${esc(changeDevice ? "auto" : key)}">
+      ${field("采集设备", `<select id="serial"${retake ? " disabled" : ""}${requireDevice ? " required" : ""}>${options}</select>`, hint)}
+      ${unavailable ? '<p class="hint">暂未发现采集设备。连接 ADB 设备或配置模拟器后，请重新打开此窗口。</p>' : ""}
+      <div class="actions dialog-actions"><button class="primary"${unavailable ? " disabled" : ""}>${retake ? "确认只补拍此页" : changeDevice ? "更换设备并重跑" : continuing ? "开始采集" : "执行"}</button></div>
+    </form>`);
+    if (changeDevice) {
+      for (const option of $("#serial").options)
+        if (option.value === job.serial) option.disabled = true;
+    }
     return;
   }
   if (cmd === "deliver") {
-    const files = vals("shot");
-    if (files.length < 4 || files.length > 5)
-      throw Error("请先勾选 4～5 张不同功能或处理效果的截图");
-    const job = detail.id;
-    const { handoff } = await api("/api/jobs/" + job + "/deliver", { files });
-    await refresh();
-    showDeliveryResult(job, handoff);
+    const review = reviewState(detail);
+    if (!review.canDeliver) throw Error("请核对本批当前目标和勾选结果");
+    await deliverOrSync(detail.id, false, review.files);
   }
+}
+
+async function deliverOrSync(job, syncOnly, files, confirmation) {
+  if (publishing.has(job)) return;
+  publishing.add(job);
+  const panel = $(".review-panel");
+  if (panel) panel.inert = true;
+  const control = syncOnly ? '[data-act="sync"]' : "#approve-delivery";
+  const label = $(control);
+  const previous = label?.textContent;
+  if (label) label.textContent = syncOnly ? "正在同步…" : "正在归档…";
+  let result;
+  try {
+    const suffix = confirmation ? "?confirmed=" + encodeURIComponent(confirmation) : "";
+    result = await api(`/api/jobs/${encodeURIComponent(job)}/${syncOnly ? "sync" : "deliver"}${suffix}`, syncOnly ? {} : { files });
+  } catch (ex) {
+    // Local archive may already have succeeded before LogoGen failed.
+    await refresh().catch(() => {});
+    throw ex;
+  } finally {
+    publishing.delete(job);
+    if (panel) panel.inert = false;
+    if (label) label.textContent = previous;
+  }
+  try { await refresh(); }
+  catch {
+    toast("已提交成功，状态刷新失败。请重新打开本批查看结果，不要重复提交。");
+    return;
+  }
+  if (detail?.id === job && !modal.open) showDeliveryResult(job, syncOnly ? result : result.handoff);
 }
 function error(e) {
   if (modal.open) $("#form-error").textContent = e.message;
@@ -1765,7 +1971,11 @@ document.addEventListener("click", async (e) => {
   } catch (ex) {
     error(ex);
   } finally {
-    b.disabled = false;
+    if (b.isConnected) {
+      if (b.id === "approve-delivery") updateReviewSelection();
+      else if (["batchFusion", "clearMatches", "runSelected"].includes(b.dataset.act)) updateFusionSelection();
+      else b.disabled = false;
+    }
   }
 });
 document.addEventListener("dblclick", (e) => {
@@ -1776,19 +1986,18 @@ document.addEventListener("dblclick", (e) => {
 });
 document.addEventListener("submit", async (e) => {
   e.preventDefault();
-  const form = e.target,
-    go = form.querySelector("[type=submit],button.primary");
-  if (go) go.disabled = true;
+  const form = e.target;
+  if (form.dataset.submitting) return;
+  form.dataset.submitting = "true";
+  form.setAttribute("aria-busy", "true");
+  const controls = [...form.querySelectorAll("button:enabled, input:enabled, select:enabled, textarea:enabled")];
+  controls.forEach((el) => { el.disabled = true; });
+  if (modal.contains(form)) $("#form-error").textContent = "";
   try {
     if (form.id === "replace-screenshots") {
       const { job, confirmation } = form.dataset;
-      const handoff = await api(
-        `/api/jobs/${job}/sync?confirmed=${encodeURIComponent(confirmation)}`,
-        {},
-      );
       modal.close();
-      await refresh();
-      showDeliveryResult(job, handoff);
+      await deliverOrSync(job, true, null, confirmation);
       return;
     } else if (form.id === "cleanup-form") {
       const ids = vals("cleanup-id").map(Number);
@@ -1824,56 +2033,53 @@ document.addEventListener("submit", async (e) => {
       selectedPlatform.clear();
       refreshCatalog = true;
     } else if (form.id === "run-selected") {
-      const keys = [...selectedPlatform],
-        ids = [],
-        issues = [];
-      if (keys.length > 200)
-        throw Error("单次队列支持最多 200 个应用，请缩小筛选范围");
+      const keys = [...selectedPlatform], devices = selectedBatchDevices("batchDevice");
+      const batchId = listViews.fusion.batch;
+      const progress = $("#queue-progress");
+      const projects = [], issues = [];
+      if (!keys.length || keys.length > 200) throw Error("请选择 1～200 个应用");
       for (const record of keys) {
+        if (!form.isConnected || !modal.open) return;
+        const name = platformCatalog.rows.find((r) => r.feishu_record_id === record)?.app_name || record;
+        progress.textContent = `正在接入 ${projects.length + issues.length + 1} / ${keys.length} · ${name}`;
         try {
           const existing = state.projects.find((p) => p.fusion_id === record);
-          ids.push(
-            existing?.id ||
-              (await api("/api/fusion/bind", { record, source: "", sdk: "" }))
-                .id,
-          );
+          const id = existing?.id || (await api("/api/fusion/bind", { record, source: "", sdk: "" })).id;
+          projects.push(id);
         } catch (ex) {
-          issues.push(
-            (platformCatalog.rows.find((r) => r.feishu_record_id === record)
-              ?.app_name || record) +
-              " · " +
-              ex.message,
-          );
+          issues.push({ record, name, message: ex.message });
         }
       }
-      const result = ids.length
-        ? await api("/api/jobs", {
-            projects: ids,
-            ...selectedBatchDevices("batchDevice"),
-            whitepack_batch_id: listViews.fusion.batch,
-          })
+      if (!form.isConnected || !modal.open) return;
+      progress.textContent = `正在创建 ${projects.length} 个任务，关闭窗口不会取消提交。`;
+      const { ids } = projects.length
+        ? await api("/api/jobs", { projects, ...devices, whitepack_batch_id: batchId })
         : { ids: [] };
-      selectedPlatform.clear();
-      modal.close();
-      await refresh();
-      dialog(
-        "生产入队结果",
-        `<p>本次创建 ${result.ids.length} 个任务。</p>${issues.map((msg) => `<p class="error">${esc(msg)}</p>`).join("")}<div class="actions dialog-actions">${actionLink("#jobs", "查看任务队列", { glyph: "arrow", style: "primary", id: "open-queued" })}</div>`,
-      );
-      $("#open-queued").onclick = () => modal.close();
+      for (const record of keys)
+        if (!issues.some((issue) => issue.record === record)) selectedPlatform.delete(record);
+      if (form.isConnected && modal.open) {
+        modal.close();
+        await showQueueResults(ids, issues);
+      } else {
+        toast(`已创建 ${ids.length} 个任务，${issues.length} 个应用未接入。`);
+        await refresh();
+      }
       return;
     } else if (form.id === "binding-form") {
+      const serial = $("#fusionSerial").value;
+      const batch = route() === "fusion" ? listViews.fusion.batch : "";
       const bound = await api("/api/fusion/bind", {
         record: form.dataset.record,
         source: $("#fusionSource").value.trim(),
       });
       if (e.submitter?.dataset.mode === "run") {
         const r = await api("/api/jobs", {
-          projects: [bound.id],
-          serial: $("#fusionSerial").value,
+          projects: [bound.id], serial, whitepack_batch_id: batch,
         });
+        selectedPlatform.delete(form.dataset.record);
         location.hash = "jobs/" + r.ids[0];
-      } else location.hash = "projects";
+      } else if (route() === "fusion") toast("已接入，未创建任务。");
+      else location.hash = "projects";
     } else if (form.id === "project-form") {
       const recipe = JSON.parse($("#precipe").value),
         titles = $("#ptitles")
@@ -1913,8 +2119,12 @@ document.addEventListener("submit", async (e) => {
         ...selectedBatchDevices("serial"),
         rebuild: $("#rebuild").checked,
       });
-      location.hash =
-        result.ids.length === 1 ? "jobs/" + result.ids[0] : "projects";
+      if (result.ids.length !== 1) {
+        modal.close();
+        await showQueueResults(result.ids);
+        return;
+      }
+      location.hash = "jobs/" + result.ids[0];
     } else if (form.id === "screenshot-review-form") {
       const { job, decision, event } = form.dataset;
       const note = $("#review-note")?.value.trim() || "";
@@ -1933,13 +2143,17 @@ document.addEventListener("submit", async (e) => {
         serial: $("#serial").value,
         operation: form.dataset.op,
       });
+      selected.clear();
+      toast(form.dataset.op.startsWith("retake:") ? "单页补拍已入队" : "任务已重新入队");
     }
     modal.close();
     await refresh();
   } catch (ex) {
     error(ex);
   } finally {
-    if (go) go.disabled = false;
+    controls.forEach((el) => { el.disabled = false; });
+    delete form.dataset.submitting;
+    form.removeAttribute("aria-busy");
   }
 });
 
@@ -1997,7 +2211,7 @@ document.addEventListener("change", async (e) => {
     if (e.target.classList.contains("fusion-choice")) {
       if (e.target.checked) selectedPlatform.add(e.target.value);
       else selectedPlatform.delete(e.target.value);
-      $("#fusionChosen").textContent = "已选 " + selectedPlatform.size + " 项";
+      updateFusionSelection();
     }
     if (e.target.dataset.listStatus) {
       const section = e.target.dataset.listStatus;
@@ -2011,7 +2225,8 @@ document.addEventListener("change", async (e) => {
       updateListView(e.target.dataset.listSize, { pageSize: Number(e.target.value) });
     }
     if (e.target.id === "pmode") toggleSource();
-    if (e.target.name === "shot") selected = new Set(vals("shot"));
+    if (e.target.name === "shot") updateReviewSelection();
+    if (e.target.closest("#modal") && (e.target.id === "serial" || e.target.id === "fusionSerial" || e.target.id === "batchDevice" || ["serial", "batchDevice"].includes(e.target.name))) updateDevicePlan();
     if (e.target.id === "recipe-file" && e.target.files[0])
       applyRecipe(JSON.parse(await e.target.files[0].text()));
     if (e.target.id === "project-file" && e.target.files[0]) {
@@ -2068,7 +2283,7 @@ setInterval(async () => {
     refreshing ||
     fullRefreshes ||
     modal.open ||
-    preview.open ||
+    preview.open || publishing.has(detail?.id) ||
     document.hidden
   )
     return;

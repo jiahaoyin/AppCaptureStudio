@@ -129,6 +129,24 @@ class CrossRepoFallbackTests(unittest.TestCase):
 
 
 class ModelWireContractTests(unittest.TestCase):
+    def test_same_model_name_different_gateway_is_rejected_before_request(self):
+        import sys
+        from types import SimpleNamespace
+        from studio.fusion_runtime import execute, text_route_fingerprint
+
+        common = {"model": "same-name", "source": {"api_base": "config"}, "api_key": "fixture"}
+        planned = {**common, "api_base": "https://old.invalid/v1"}
+        effective = {**common, "api_base": "https://changed.invalid/v1"}
+        modules = {
+            "core.api_urls": SimpleNamespace(chat_completions_url=Mock()),
+            "web.core.text_apis": SimpleNamespace(effective_text_api=Mock(return_value=effective)),
+        }
+        with patch.dict(sys.modules, modules), patch("httpx.post") as post:
+            with self.assertRaisesRegex(ValueError, "网关"):
+                execute({"operation": "analyze", "model": common["model"],
+                         "route_fingerprint": text_route_fingerprint(planned), "messages": []})
+            post.assert_not_called()
+
     def test_json_cannot_hide_a_conflicting_second_field(self):
         import json
         from studio.fusion_runtime import json_object
@@ -138,6 +156,77 @@ class ModelWireContractTests(unittest.TestCase):
             with self.assertRaises(json.JSONDecodeError):
                 json_object(raw)
         self.assertEqual(json_object('```json\n{"recipe":{"targets":[]}}\n```'), {"recipe": {"targets": []}})
+
+
+class JobDetailWorkflowTests(unittest.TestCase):
+    def test_shots_preview_and_archive_use_same_current_delivery(self):
+        from fastapi.testclient import TestClient
+        from studio import server, workflow as flow
+        from studio.common import read, save, sha
+        from test_execution_fixes import prepare_review
+
+        with tempfile.TemporaryDirectory() as td, patch.object(flow, "DATA", Path(td)), \
+                patch.object(server.notifications, "latest", return_value=None):
+            flow.init()
+            with flow.db() as conn:
+                conn.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?)",
+                             ("fixture", "new", "Fresh", "review", "", "", "{}", "auto", "emulator-test"))
+            base, names = prepare_review("fixture", count=5)
+            client = TestClient(server.app, base_url="http://localhost", client=("127.0.0.1", 9000))
+            endpoint = "/api/jobs/fixture"
+            approved = read(base / "candidates.json")
+            save(base / "candidates-before-repair.json", [approved[-1]])
+            save(base / "candidates.json", approved[:-1])
+            pending = client.get(endpoint).json()
+            self.assertEqual(len(pending["shots"]), 4)
+            self.assertEqual(len(pending["delivery_targets"]), 5)
+            self.assertFalse(pending["delivery_eligible"])
+            self.assertEqual([shot["file"] for shot in pending["previous_shots"]], names[-1:])
+
+            save(base / "candidates.json", approved)
+            ready = client.get(endpoint).json()
+            self.assertTrue(ready["delivery_eligible"])
+            response = client.post(endpoint + "/deliver", json={"files": names}, headers={"x-studio": "local"})
+            self.assertEqual(response.status_code, 200, response.text)
+            working = base / "raw" / names[0]
+            raw = working.read_bytes()
+            working.write_bytes(b"changed working copy")
+            archived = client.get(endpoint + "/file/" + names[0])
+            self.assertEqual(archived.status_code, 200, archived.text)
+            self.assertEqual(archived.content, raw)
+            self.assertFalse(client.get(endpoint).json()["delivery_eligible"])
+
+    def test_execution_delta_shows_actual_changed_fields_without_secrets(self):
+        from studio import server
+        from studio.common import save
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            save(base / "analysis.json", {"recipe": {"targets": [{"expect": ["Home"]}]}, "injection": {}})
+            save(base / "capture_plan.json", {"targets": [{"expect": ["Gallery"]}]})
+            save(base / "injection_plan.json", {"decision": {"reason": "api_key: fixturesecret123"}})
+            save(base / "execution-diff.json", {"recipe_origin": "model"})
+            change = server._execution_delta(base, base / "analysis.json", base / "execution-diff.json")
+            self.assertEqual(change["changes"][0]["field"], "recipe.targets[0].expect[0]")
+            self.assertEqual(change["changes"][0]["executed"], '"Gallery"')
+            self.assertNotIn("fixturesecret123", str(change))
+
+    def test_old_archive_is_read_only_and_hash_verified(self):
+        from studio import server
+        from studio.common import save, sha
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            image = base / "delivery/screenshots/01-view-1.png"
+            image.parent.mkdir(parents=True)
+            image.write_bytes(b"legacy picture")
+            job = {"id": "fixture", "project": "sample"}
+            manifest = dict(schema_version=1, run=job["id"], project=job["project"], approved_at="2026-12-16",
+                            screenshots=[{"file": "screenshots/01-view-1.png", "sha256": sha(image)}])
+            save(base / "delivery/manifest.json", manifest)
+            self.assertEqual(server._legacy_archive(job, base)[0]["archived_path"], "screenshots/01-view-1.png")
+            image.write_bytes(b"not the approved picture")
+            self.assertEqual(server._legacy_archive(job, base), [])
 
 
 if __name__ == "__main__":

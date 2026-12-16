@@ -1,5 +1,4 @@
 """Read the local Fusion application catalogue and call its active model configuration."""
-import hashlib
 import json
 import os
 import subprocess
@@ -115,11 +114,11 @@ def model_settings(*, catalog_from_local=False):
 
 
 def channels(*, details=None):
+    from .fusion_runtime import text_route_fingerprint
+
     return [
         {**{k: row.get(k) for k in ("key", "label", "model", "ready")},
-         "route_fingerprint": hashlib.sha256(
-             json.dumps([row.get("api_base"), row.get("source")], sort_keys=True).encode()
-         ).hexdigest()}
+         "route_fingerprint": text_route_fingerprint(row)}
         for row in (model_settings() if details is None else details).get("text", [])
     ]
 

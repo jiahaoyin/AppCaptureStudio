@@ -126,7 +126,10 @@ class WorkstationTests(unittest.TestCase):
         base = flow.folder(job)
         save(base/"bundle/build_attestation.json", {"package":"com.huefix_flutter.android"})
         result = {"status":"verified","verified_images":4}
+        targets = ["overview", "edit", "compare", "export"]
         with patch.object(flow,"get",return_value=job), patch.object(flow,"mark"), \
+             patch.object(flow,"delivery_targets",return_value=targets), \
+             patch.object(flow,"delivery_candidates",return_value=[{"target": target} for target in targets]), \
              patch.object(fusion,"identity",return_value={"app_name":"Huefix","package_name":"com.huefix.android"}), \
              patch.object(handoff,"publish",return_value=result) as publish:
             self.assertEqual(server.sync_delivery("job"),result)
@@ -159,17 +162,11 @@ class WorkstationTests(unittest.TestCase):
         with flow.db() as c:
             c.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?)",
                       ("job","project","App","review","","","{}","auto","test"))
-        base = flow.folder(flow.get("job"))
-        (base/"raw").mkdir(parents=True)
-        shots = []
-        for i in range(4):
-            path = base/"raw"/f"view-{i}_test.png"
-            path.write_bytes(bytes([i]))
-            shots.append(dict(target=f"view-{i}",file=path.name,sha256=sha(path)))
-        save(base/"candidates.json",shots)
-        for name in ["capture_plan","product_profile","build_attestation"]:
-            save(base/"bundle"/(name+".json"),{})
-        return base,[s["file"] for s in shots]
+        if __package__:
+            from .test_execution_fixes import prepare_review
+        else:
+            from test_execution_fixes import prepare_review
+        return prepare_review("job")
 
     def test_delivery_is_idempotent_and_integrity_checked(self):
         base,names = self.review()
@@ -244,3 +241,4 @@ class WorkstationTests(unittest.TestCase):
         updated = next(job for job in server.state()["jobs"] if job["id"] == "older")
         self.assertEqual(updated["updated_at"], "2026-12-10T00:00:10+00:00")
         self.assertGreater(updated["event_seq"], jobs["older"]["event_seq"])
+

@@ -1,4 +1,5 @@
 """Runs in the local LogoGen interpreter so credentials stay with their owner."""
+import hashlib
 import json
 import re
 import sys
@@ -9,6 +10,11 @@ ANALYSIS_CONTEXT_TOKENS = 1_048_576
 ANALYSIS_COMPACT_TOKENS = 900_000
 ANALYSIS_REASONING_EFFORT = "max"
 ANALYSIS_REQUEST_TIMEOUT = 300
+
+
+def text_route_fingerprint(route):
+    """Identify the effective gateway and setting origins without reading its secret."""
+    return hashlib.sha256(json.dumps([route.get("api_base"), route.get("source")], sort_keys=True).encode()).hexdigest()
 
 
 def estimated_tokens(messages, tools=None):
@@ -184,8 +190,10 @@ def execute(request):
     route = effective_text_api('STYLE_ANALYZER')
     if not route['api_key'] or not route['model']:
         raise ValueError('LogoGen 的 STYLE_ANALYZER 缺少模型或凭据')
-    if route['model'] != request['model']:
-        raise ValueError('分析渠道的模型在排队后已变化，请重新分析')
+    if route['model'] != request['model'] or (
+            request.get("route_fingerprint") is not None
+            and text_route_fingerprint(route) != request["route_fingerprint"]):
+        raise ValueError('分析渠道的模型或网关在排队后已变化，请重新分析')
     if request["operation"] == "repair_agent":
         from core.api_urls import normalize_chat_base
         from dsh_repair import run_agent
