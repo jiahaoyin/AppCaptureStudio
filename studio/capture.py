@@ -17,8 +17,8 @@ from .models import Action, FEEDBACK_PAGE, REPORT_ACTION
 FIRST_LAUNCH_TERMS = "应用首启条款待确认。请在模拟器内核对并处理条款页，然后授权继续采集。"
 FEEDBACK_FORM_FIELDS = {"submit", "send", "description", "enter details...", "提交", "发送", "问题描述"}
 EXACT_MARKERS = ("icon:", "widget:", "source:", "key:", "semantics:", "checkbox:", "enabled:")
-LOADING_LABEL = re.compile(r"^(?:loading\b|opening\b|initializing\b|preparing\b|please wait\b|正在(?:加载|初始化|读取)|请稍候).*(?:\.\.\.|…)$", re.I)
-EMPTY_LABEL = re.compile(r"^(?:no [\w -]+ yet|nothing here yet|暂无.+)$", re.I)
+LOADING_LABEL = re.compile(r"^(?:(?:loading|opening|initializing|preparing|please wait|正在(?:加载|初始化|读取)|请稍候)|(?:loading\b|opening\b|initializing\b|preparing\b|please wait\b|正在(?:加载|初始化|读取)|请稍候).*(?:\.\.\.|…))$", re.I)
+EMPTY_LABEL = re.compile(r"^(?:no [\w -]+ yet|no results(?: found)?|nothing here yet|暂无.+)$", re.I)
 
 
 def screen_state(labels):
@@ -550,7 +550,8 @@ class Device:
     def match_point(entries, query, match_index):
         points = {point for text, point in entries if text == query}
         if not points and match_index is None and not query.startswith(EXACT_MARKERS):
-            points = {point for text, point in entries if query in text}
+            pattern = page_marker_pattern(query)
+            points = {point for text, point in entries if pattern.search(text)}
         if match_index is not None and len(points) >= match_index:
             return sorted(points, key=lambda point: (point[1], point[0]))[match_index - 1], len(points)
         if match_index is None and len(points) == 1:
@@ -603,8 +604,27 @@ class Device:
             else:
                 snapshots = self.page_snapshots(end, observations=observations) if observations is not None else self.page_snapshots(end)
             has_match = False
+            # Positive markers must coexist in one observation; an independently
+            # observed overlay, loading state or explicit exclusion vetoes that frame.
+            capture_veto = ()
+            if for_capture:
+                snapshots = list(snapshots)
+                whole_screen = list(dict.fromkeys(
+                    [row["label"] for row in rows] if scopes else
+                    [label for snapshot in snapshots for label in snapshot]
+                ))
+                visible_text = [label_text(text) for text in whole_screen]
+                capture_veto = tuple(label for label in excludes if any(label_text(label) in text for text in visible_text))
+                capture_veto += tuple(label for label in whole_screen if LOADING_LABEL.fullmatch(label.strip()))
+                if not any(EMPTY_LABEL.fullmatch(label.strip()) for label in labels):
+                    capture_veto += tuple(label for label in whole_screen if EMPTY_LABEL.fullmatch(label.strip()))
+                if blocker := self.startup_blocker(whole_screen):
+                    capture_veto += ("首启流程尚未结束：" + blocker,)
+                capture_veto = tuple(dict.fromkeys(capture_veto))
+                if whole_screen:
+                    last_visible = whole_screen
             for snapshot in snapshots:
-                if snapshot:
+                if snapshot and not for_capture:
                     last_visible = snapshot
                 if snapshot and not best:
                     visible = snapshot
@@ -612,16 +632,20 @@ class Device:
                 matched = tuple(label for label, pattern in zip(labels, patterns)
                                 if any(pattern.search(text) for text in texts))
                 if matched == labels:
-                    whole_screen = [row["label"] for row in rows] if scopes else snapshot
-                    whole = [label_text(text) for text in whole_screen]
-                    rejected = tuple(label for label in excludes if any(label_text(label) in text for text in whole))
-                    state, blockers = screen_state(snapshot)
-                    if (startup or for_capture) and state == "loading":
-                        rejected = tuple(dict.fromkeys([*rejected, *blockers]))
+                    if for_capture:
+                        rejected = capture_veto
+                    else:
+                        whole_screen = [row["label"] for row in rows] if scopes else snapshot
+                        whole = [label_text(text) for text in whole_screen]
+                        rejected = tuple(label for label in excludes if any(label_text(label) in text for text in whole))
+                        state, blockers = screen_state(snapshot)
+                        if startup and state == "loading":
+                            rejected = tuple(dict.fromkeys([*rejected, *blockers]))
                     if not rejected:
                         if for_capture:
-                            self.check_feedback(snapshot)
-                        if not startup or (stable_since is not None and time.monotonic() - stable_since >= .8):
+                            self.check_feedback(whole_screen)
+                        stable_for = .8 if startup else .3 if for_capture else 0
+                        if not stable_for or (stable_since is not None and time.monotonic() - stable_since >= stable_for):
                             return
                         has_match = True
                 if len(matched) > len(best):
@@ -826,9 +850,13 @@ class Device:
             rows = self.flutter_labels()
             fields = [row for row in rows if row.get("editable") and label_text(row["label"]) == label_text(selector)
                       and (not action.within or action.within in row.get("owners", ()))]
-            if len(fields) != 1 or "inputFocus" not in fields[0]:
+            if action.match_index is not None:
+                fields.sort(key=lambda row: (row["y"], row["x"]))
+                field = fields[action.match_index - 1] if len(fields) >= action.match_index else None
+            else:
+                field = fields[0] if len(fields) == 1 else None
+            if field is None or "inputFocus" not in field:
                 return None
-            field = fields[0]
             xy = field["x"], field["y"]
             values = [row["label"] for row in rows if row.get("fieldValue") and (row["x"], row["y"]) == xy]
             return xy, field["inputFocus"], next(iter(values), "")
@@ -836,6 +864,8 @@ class Device:
         time.sleep(.4)
         state = current() if self.probe else None
         if state is None:
+            if self.probe:
+                raise PageWaitError((action.label,), blocked_by=("未能唯一核对本次输入框及其焦点，未写入演示文字",))
             self.adb("shell", "input", "text", action.value.replace(" ", "%s"))
             return point
         for attempt in range(3):
@@ -877,7 +907,7 @@ class Device:
                 return point
         # A keyboard can keep focus on its suggestion strip while the application
         # loses its text connection. Only the injected debug probe can take this path.
-        if self.probe_dir and self._edit_visible_field(selector, action):
+        if action.match_index is None and self.probe_dir and self._edit_visible_field(selector, action):
             return point
         raise PageWaitError((action.label,), blocked_by=("输入框未回读到本步演示值",))
 
@@ -980,8 +1010,13 @@ class Device:
         if target.ready_labels or target.demo_ready:
             self.wait_target(target, for_capture=True)
         else:
+            # Old hand-authored tasks may have no page marker. They remain
+            # available for manual evaluation, but a blank/loading page is not a candidate.
             for snapshot in self.page_snapshots(time.monotonic() + 5):
                 self.check_feedback(snapshot)
+                state, _ = screen_state(snapshot)
+                if state != "page":
+                    raise CapturePresentationError("当前仍处于空态、加载或首启流程，未采集")
         if self.keyboard_visible():
             raise CapturePresentationError("目标页重新打开了输入法，拍摄前需要收起键盘")
         data = self.adb("exec-out", "screencap", "-p")

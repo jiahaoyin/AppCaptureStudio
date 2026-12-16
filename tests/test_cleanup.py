@@ -38,7 +38,9 @@ class CleanupTests(TestCase):
         event = str(cleanup.CARD_OFFSET + self.row["id"])
         self.assertEqual(cleanup.decide("other", event, "uninstall", self.row["token"]), "denied")
         self.assertEqual(cleanup.decide("fixture", event, "uninstall", "wrong"), "denied")
-        with patch.object(cleanup.capture, "Device") as device:
+        # No real ADB or connected device is needed to prove that unapproved
+        # cleanup never creates a Device or initiates an uninstall.
+        with patch.object(cleanup.capture, "devices", return_value=[]), patch.object(cleanup.capture, "Device") as device:
             cleanup._device_work()
             device.assert_not_called()
         self.assertEqual(cleanup.decide("fixture", event, "uninstall", self.row["token"]), "applied")

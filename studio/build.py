@@ -2,12 +2,13 @@ import base64
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
 import uuid
 import zipfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
@@ -21,7 +22,7 @@ WRAPPER = Path(__file__).with_name("capture_entry.dart").read_text(encoding="utf
 PROBE_SIGNATURE = hashlib.sha256(WRAPPER.encode()).hexdigest()
 DEFAULT_ADAPTER = "Future<void> prepareCapture() async {}\n"
 CAPTURE_FLUTTER_VERSION = "3.29.3"
-FLUTTER_BUILD_COMPATIBILITY = "flutter-3.29-16k-picker-v2"
+FLUTTER_BUILD_COMPATIBILITY = "flutter-3.29-16k-picker-v3"
 # Keep the paths written by older versions so interrupted builds can still be restored.
 FLUTTER_BUILD_FILES = {
     ".fvmrc", ".fvm/fvm_config.json", "android/settings.gradle", "android/settings.gradle.kts",
@@ -123,6 +124,8 @@ def write_source(path, content):
 def restore(journal):
     record = read(journal)
     workspace = child(DATA / "workspaces", record["workspace"])
+    if project_relative := record.get("project_relative"):
+        workspace = child(workspace, project_relative)
     replacements = record.get("replacements", [])
     if record.get("replacement"):
         replacements = [record["replacement"], *replacements]
@@ -156,19 +159,117 @@ def restore(journal):
     journal.unlink()
 
 
-def snapshot(config, directory):
+def snapshot_layout(config):
+    """Resolve the app and same-revision, same-repository Pub path dependencies."""
+    from yaml import YAMLError, safe_load
+
+    root, commit = Path(config["root"]), config["commit"]
+    app = Path(config["source"]).relative_to(root).as_posix()
+    git = tool("git")
+    specs = {}
+
+    def spec(folder, filename="pubspec.yaml", optional=False):
+        name = posixpath.join(folder, filename) if folder != "." else filename
+        key = (folder, filename)
+        if key in specs:
+            return specs[key]
+        try:
+            raw = run([git, "show", f"{commit}:{name}"], root)
+        except (OSError, ValueError) as exc:
+            if optional:
+                specs[key] = {}
+                return {}
+            raise ValueError(f"Git 提交中缺少 Flutter 依赖清单：{name}。请核对本地依赖路径并提交源码。") from exc
+        try:
+            value = safe_load(raw) or {}
+        except (YAMLError, UnicodeError) as exc:
+            raise ValueError(f"Flutter 依赖清单无法读取：{name}") from exc
+        if not isinstance(value, dict):
+            raise ValueError(f"Flutter 依赖清单必须是对象：{name}")
+        specs[key] = value
+        return value
+
+    def relative_to(folder, local_path):
+        if (not isinstance(local_path, str) or not local_path.strip() or
+                "\x00" in local_path or PureWindowsPath(local_path).drive or local_path.startswith(("/", "\\"))):
+            raise ValueError(f"截图构建只支持同一 Git 仓库中的相对路径依赖：{local_path!r}")
+        target = posixpath.normpath(posixpath.join(folder, local_path.replace("\\", "/")))
+        if target == ".." or target.startswith("../") or target.startswith("/"):
+            raise ValueError(f"Flutter 依赖路径已超出当前 Git 仓库：{local_path}")
+        return target
+
+    seen = set()
+    workspace_files = set()
+    pending = [app]
+    if spec(app).get("resolution") == "workspace":
+        parent = posixpath.dirname(app) or "."
+        while True:
+            members = spec(parent, optional=True).get("workspace")
+            if isinstance(members, list):
+                workspace_files.add(posixpath.normpath(posixpath.join(parent, "pubspec.yaml")))
+                for name in ("pubspec.lock", "pubspec_overrides.yaml"):
+                    file = posixpath.normpath(posixpath.join(parent, name))
+                    try:
+                        run([git, "cat-file", "-e", f"{commit}:{file}"], root)
+                    except (OSError, ValueError):
+                        continue
+                    workspace_files.add(file)
+                if any(not isinstance(item, str) or any(ch in item for ch in "*?[]{}") for item in members):
+                    raise ValueError("截图构建需要在 Pub workspace 中明确列出各应用与依赖目录")
+                pending.extend(relative_to(parent, item) for item in members)
+                pending.append(parent)
+                break
+            if parent == ".":
+                raise ValueError("项目声明使用 Pub workspace，但固定提交中未找到上级 workspace 清单")
+            parent = posixpath.dirname(parent) or "."
+
+    while pending:
+        folder = pending.pop()
+        if folder in seen:
+            continue
+        seen.add(folder)
+        if len(seen) > 64:
+            raise ValueError("Flutter 同仓相对路径依赖数量超过隔离构建上限")
+        for manifest in (spec(folder), spec(folder, "pubspec_overrides.yaml", optional=True)):
+            for section in ("dependencies", "dev_dependencies", "dependency_overrides"):
+                declared = manifest.get(section) or {}
+                if not isinstance(declared, dict):
+                    continue
+                for descriptor in declared.values():
+                    if isinstance(descriptor, dict) and "path" in descriptor:
+                        pending.append(relative_to(folder, descriptor["path"]))
+    if app == ".":
+        return ".", ()
+    # Keep old standalone snapshots flat. A monorepo snapshot preserves original
+    # repository-relative paths (including any workspace configuration files).
+    if seen == {app} and not workspace_files:
+        return ".", ()
+    if "." in seen:
+        return app, ()
+    roots = sorted(seen | workspace_files)
+    selected = tuple(path for path in roots if not any(path.startswith(parent + "/") for parent in seen if parent != path))
+    return app, selected
+
+
+def snapshot(config, directory, layout=None):
     prefix = Path(config["source"]).relative_to(config["root"]).as_posix()
-    tree = config["commit"] + (":" + prefix if prefix != "." else "")
+    relative, paths = layout or (".", ())
+    tree = config["commit"]
+    if relative == "." and prefix != ".":
+        tree += ":" + prefix
     archive = directory.parent / (uuid.uuid4().hex + ".zip")
     directory.mkdir(parents=True, exist_ok=False)
     try:
-        run([tool("git"), "archive", "--format=zip", "-o", archive, tree], config["root"], timeout=300)
+        args = [tool("git"), "archive", "--format=zip", "-o", archive, tree]
+        if paths:
+            args.extend(("--", *paths))
+        run(args, config["root"], timeout=300)
         with zipfile.ZipFile(archive) as z:
             for item in z.infolist():
                 dest = child(directory, item.filename)
                 if (item.external_attr >> 16) & 0o170000 == 0o120000:
                     # The selected SDK is passed to the build separately.
-                    if item.filename == ".fvm/flutter_sdk" or re.fullmatch(r"\.fvm/versions/[^/\\]+", item.filename):
+                    if re.search(r"(?:^|/)\.fvm/(?:flutter_sdk|versions/[^/\\]+)$", item.filename):
                         continue
                     raise ValueError(f"快照含符号链接，需要在应用配置中处理：{item.filename}")
                 if item.is_dir():
@@ -177,6 +278,9 @@ def snapshot(config, directory):
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     with z.open(item) as src, dest.open("xb") as out:
                         shutil.copyfileobj(src, out)
+    except Exception:
+        shutil.rmtree(directory)
+        raise
     finally:
         archive.unlink(missing_ok=True)
 
@@ -220,12 +324,13 @@ def produce(config, bundle, report):
         result = dict(mode="apk", sha256=sha(apk), **identify(apk))
     else:
         flutter = flutter_path()
+        layout = snapshot_layout(config)
         version_file = flutter.parent / "cache/flutter.version.json"
         version = read(version_file) if version_file.exists() else {"version":run([flutter, "--version"]).decode()}
         adapter = config.get("adapter_text") or DEFAULT_ADAPTER
         patch = capture_source_patch(config, source_patch(config))
         inputs = [config["root"],config["source"],config["commit"],str(flutter),version,WRAPPER,adapter,
-                  FLUTTER_BUILD_COMPATIBILITY, bool(config.get("gallery"))]
+                  FLUTTER_BUILD_COMPATIBILITY, bool(config.get("gallery")), layout]
         if patch:
             inputs.append(patch.signature)
         cache_key = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
@@ -245,7 +350,7 @@ def produce(config, bundle, report):
             shutil.copyfile(cached, apk)
             result = dict(read(record), cache_hit=True)
         else:
-            source_key = hashlib.sha256(json.dumps([config["root"],config["source"],config["commit"],str(flutter)]).encode()).hexdigest()
+            source_key = hashlib.sha256(json.dumps([config["root"],config["source"],config["commit"],str(flutter),layout,FLUTTER_BUILD_COMPATIBILITY]).encode()).hexdigest()
             pointer = DATA / "snapshots" / (source_key + ".json")
             if (pointer.exists() and child(DATA/"workspaces",read(pointer)["workspace"]).is_dir()
                     and not (DATA/"recovery"/(read(pointer)["workspace"]+".json")).exists()):
@@ -253,15 +358,18 @@ def produce(config, bundle, report):
             else:
                 workspace = DATA / "workspaces" / uuid.uuid4().hex[:12]
                 report("正在提取指定 Git 提交")
-                snapshot(config, workspace)
+                snapshot(config, workspace, layout)
                 save(pointer,dict(workspace=workspace.name))
+            base_workspace = workspace
+            if layout[0] != ".":
+                workspace = child(base_workspace, layout[0])
             files = {ENTRY: WRAPPER.encode(), ADAPTER: adapter.encode()}
             if patch and patch.generated_path:
                 files[patch.generated_path] = patch.generated_content
             if any(child(workspace, name).exists() for name in files):
                 raise ValueError("应用已使用预留的注入文件名，已停止构建")
-            journal = DATA / "recovery" / (workspace.name + ".json")
-            recovery = dict(workspace=workspace.name, files={k:hashlib.sha256(v).hexdigest() for k,v in files.items()})
+            journal = DATA / "recovery" / (base_workspace.name + ".json")
+            recovery = dict(workspace=base_workspace.name, project_relative=layout[0] if layout[0] != "." else "", files={k:hashlib.sha256(v).hexdigest() for k,v in files.items()})
             replacements = flutter_build_edits(workspace)
             isar_updates = page_size.isar_edits(workspace)
             replacements.update(isar_updates)

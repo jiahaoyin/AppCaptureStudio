@@ -173,12 +173,21 @@ def image_routes(*, details=None):
 
 def _read_catalog():
     connection_warning = ""
+    catalog_from_local = False
     try:
         snap = get(CAPTURE_CATALOG_PATH, timeout=3)
     except (LogoGenConnectionError, LogoGenHTTPError) as exc:
         if isinstance(exc, LogoGenHTTPError) and exc.status == 404:
             snap = get("/api/platform/whitepack/snapshot")
-            groups = get("/api/platform/month-batches")
+            try:
+                groups = get("/api/platform/month-batches")
+            except LogoGenHTTPError as legacy:
+                if legacy.status != 404:
+                    raise
+                groups = {
+                    "months": [], "apps": [], "legacy": [], "source_ready": False,
+                    "source_warning": "LogoGen 尚未提供批次接口，当前可按白包应用接入；批次选择暂不可用。",
+                }
         elif BASE == LOCAL_BASE and (isinstance(exc, LogoGenConnectionError) or exc.status == 503):
             try:
                 snap = owner_call({"operation": "capture_catalog"}, timeout=8)
@@ -186,6 +195,7 @@ def _read_catalog():
                 raise ValueError(f"{exc}；主站本地目录也未能读取：{fallback}") from None
             groups = snap.get("groups") if isinstance(snap, dict) else None
             connection_warning = "主站 HTTP 暂不可用，已从 LogoGen 本地快照读取"
+            catalog_from_local = True
         else:
             raise
     else:
@@ -246,7 +256,7 @@ def _read_catalog():
         "batch_scopes": [{**scope, "count": counts[scope["id"]]} for scope in scopes],
         "batch_synced_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "batch_warning": "；".join(filter(None, (connection_warning, groups.get("source_warning")))),
-        "catalog_from_local": bool(connection_warning),
+        "catalog_from_local": catalog_from_local,
         "built_at": None if source_mismatch else snap.get("built_at"), "stale": snap.get("stale"),
     }
 

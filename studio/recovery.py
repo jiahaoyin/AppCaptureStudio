@@ -60,7 +60,7 @@ def classify(exc, stage):
             message.lower().startswith(("adb:", "adb.exe:")) and ADB_TRANSPORT_CLOSED.search(message)
         ):
             return "device", f"ADB 设备连接中断（{message}）"
-        if re.search(r"未连接|启动超时|device offline|no devices|device .* not found|"
+        if re.search(r"未连接|启动超时|ADB 恢复超时|device offline|no devices|device .* not found|"
                      r"秒内未响应|失去连接|断开连接|设备暂时不可用|cannot connect to daemon|failed to start daemon", message, re.I):
             return "device", concise(message)
         if "演示内容未就绪 · " in message or message.startswith(("等待页面控件超时", "等待截图页面超时", "画面近乎纯色", "截图选题校验未通过",

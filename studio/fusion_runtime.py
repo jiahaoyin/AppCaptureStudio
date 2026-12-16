@@ -125,7 +125,12 @@ def execute(request):
             }
             return {group: [{key: row.get(key) for key in keys} for row in details[group]]
                     for group, keys in fields.items()}
-        from fusion.month_batches import capture_catalog
+        try:
+            from fusion.month_batches import capture_catalog
+        except ModuleNotFoundError as error:
+            if error.name != "fusion.month_batches":
+                raise
+            raise ValueError("当前 LogoGen 不支持离线批次目录；请启动主站以读取白包快照") from error
 
         return capture_catalog()
     if request['operation']=='notify_capture':
@@ -139,7 +144,12 @@ def execute(request):
         return product_profile(request['name'])
     if request['operation']=='publish':
         from web.config import load_config
-        from web.core.capture_sets import install
+        try:
+            from web.core.capture_sets import install
+        except ModuleNotFoundError as error:
+            if error.name != "web.core.capture_sets":
+                raise
+            raise ValueError("当前 LogoGen 版本未提供截图接收模块。截图已本地归档；升级接收端后再同步。") from error
         return install(load_config().source_root_path,request['app'],Path(request['path']),request.get('confirmed',''))
     if request['operation']=='illustration':
         import httpx
@@ -284,13 +294,27 @@ def execute(request):
 
 
 def json_object(content):
+    def unique_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise json.JSONDecodeError("配方 JSON 中存在重复字段", "", 0)
+            result[key] = value
+        return result
+
+    def reject_constant(_):
+        raise json.JSONDecodeError("配方 JSON 中存在非有限数值", "", 0)
+
+    def parse(raw):
+        return json.loads(raw, object_pairs_hook=unique_pairs, parse_constant=reject_constant)
+
     try:
-        return json.loads(content)
+        return parse(content)
     except json.JSONDecodeError:
         blocks = re.findall(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n[ \t]*```", content, re.S | re.I)
         if len(blocks) != 1:
             raise
-        return json.loads(blocks[0])
+        return parse(blocks[0])
 
 
 if __name__ == '__main__':
