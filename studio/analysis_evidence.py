@@ -11,6 +11,7 @@ from urllib.parse import quote, unquote
 from PIL import Image
 
 from .common import child, tool
+from .models import DEFAULT_FLUTTER_VERSION
 
 
 TOOLS = [
@@ -237,7 +238,8 @@ class SourceFiles:
                 return None
             self.lines[cache_key] = self._safe_lines(text)
             if path.endswith(".dart") and not repository:
-                add_source_evidence(self.proof, path, text)
+                add_source_evidence(self.proof, path, text,
+                                    flutter_version=self.config.get("flutter_version", DEFAULT_FLUTTER_VERSION))
         return self.lines[cache_key]
 
     @staticmethod

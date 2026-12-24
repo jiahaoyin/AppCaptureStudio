@@ -338,6 +338,17 @@ function selectedBatchDevices(id) {
   const select = document.getElementById(id);
   return select ? { serial: select.value } : { serials: vals(id) };
 }
+function flutterVersionField() {
+  const defaultVersion = env.flutter_version || "3.29.3";
+  const versions = env.flutter_versions || ["3.29.3", "3.44.8"];
+  const options = versions.map((version) => `<option value="${esc(version)}"${version === defaultVersion ? " selected" : ""}>${esc(version)}${version === defaultVersion ? "（默认）" : ""}</option>`).join("");
+  return field("Flutter 打包版本", `<select name="flutter_version">${options}</select>`);
+}
+function updateBatchBuildOptions(form) {
+  const options = form.querySelector("#batch-build-options");
+  const projects = [...form.querySelectorAll('input[name="project"]:checked')];
+  options.hidden = options.disabled = !projects.some((project) => project.dataset.source === "true");
+}
 function updateDevicePlan() {
   const form = mb.querySelector("form");
   if (!form) return;
@@ -797,7 +808,7 @@ function jobPage(j, project) {
     head(
       esc(j.name),
       tag(j.state),
-      `批次 ${esc(j.id)} · ${esc(j.commit?.slice(0, 9) || (j.platform || project?.mode === "source" ? "源码版本待确认" : "APK 输入"))}`,
+      `批次 ${esc(j.id)} · ${esc(j.commit?.slice(0, 9) || (j.platform || project?.mode === "source" ? "源码版本待确认" : "APK 输入"))}${j.built_flutter_version || j.flutter_version ? ` · Flutter ${esc(j.built_flutter_version || j.flutter_version)}` : ""}`,
     ) +
     `<div class="actions detail-actions">${backToProjects()}${cancelButton(j)}${done && j.shots.length ? actionLink(path(j.id, "store-assets.zip"), "下载素材包", { glyph: "download", style: "primary" }) : ""}</div>
   ${archiveStatus(j)}
@@ -1803,7 +1814,7 @@ async function bindingForm(record) {
     row = platformCatalog?.rows.find((r) => r.feishu_record_id === record);
   dialog(
     row?.app_name || project?.name || "平台应用",
-    `<form id="binding-form" data-record="${esc(record)}">${field("本地 Flutter 目录", input("fusionSource", project?.source_override, 'placeholder="优先使用平台绑定的仓库"'), "仅在平台路径缺失或仓库含多个应用时填写。")}${env.flutter_version ? `<p class="hint">构建使用 Flutter ${esc(env.flutter_version)}。</p>` : ""}${field("本次设备", `<select id="fusionSerial">${deviceOptions()}</select>`)}<div class="actions dialog-actions"><button type="submit" data-mode="save">仅保存配置</button><button type="submit" class="primary" data-mode="run">分析并准备截图包</button></div></form>`,
+    `<form id="binding-form" data-record="${esc(record)}">${field("本地 Flutter 目录", input("fusionSource", project?.source_override, 'placeholder="优先使用平台绑定的仓库"'), "仅在平台路径缺失或仓库含多个应用时填写。")}${flutterVersionField()}${field("本次设备", `<select id="fusionSerial">${deviceOptions()}</select>`)}<div class="actions dialog-actions"><button type="submit" data-mode="save">仅保存配置</button><button type="submit" class="primary" data-mode="run">分析并准备截图包</button></div></form>`,
   );
 }
 function projectForm(p) {
@@ -1812,7 +1823,6 @@ function projectForm(p) {
     editKey ? "编辑应用配置" : "接入应用",
     `<form id="project-form"><div class="form-grid">${field("应用名称", input("pname", p?.name, 'required maxlength="100"'))}${field("输入类型", `<select id="pmode"><option value="source">Flutter 源码仓库</option><option value="apk" ${p?.mode === "apk" ? "selected" : ""}>现有 APK</option></select>`)}</div>
  ${field("本地来源路径", input("psource", p?.source, 'required placeholder="D:\\Apps\\MyApp"'), "源码目录应包含 pubspec.yaml。构建使用排队时的 Git HEAD。")}
- ${env.flutter_version ? `<p class="source-only hint">构建使用 Flutter ${esc(env.flutter_version)}。</p>` : ""}
  ${field("截图目标", '<textarea id="ptitles" required placeholder="每行一个不同的功能名称，共 4～5 行">' + esc(p?.recipe.targets.map((t) => t.title).join("\n")) + "</textarea>")}
  <div class="actions"><span class="source-only">${button("inspect", "从源码提取候选")}</span>${button("loadrecipe", "导入配方 JSON")}<input hidden type="file" id="recipe-file" accept=".json"></div><p class="hint" id="inspect-note"></p>
  <details id="advanced"><summary>产品画像、自动采集与演示数据</summary>${field("产品摘要", '<textarea id="psummary">' + esc(p?.recipe.summary) + "</textarea>")}
@@ -1844,13 +1854,15 @@ function batchForm(projectId = "") {
       .filter((p) => !projectId || p.id === projectId)
       .map(
         (p) =>
-          `<label class="row check"><input type="checkbox" name="project" value="${p.id}" ${projectId || state.projects.length === 1 ? "checked" : ""}><span>${esc(p.name)}</span></label>`,
+          `<label class="row check"><input type="checkbox" name="project" value="${esc(p.id)}" data-source="${p.mode === "source"}" ${projectId || state.projects.length === 1 ? "checked" : ""}><span>${esc(p.name)}</span></label>`,
       )
       .join("")}
  ${batchDeviceFields("serial")}
+ <fieldset id="batch-build-options" class="batch-devices">${flutterVersionField()}</fieldset>
  <label class="check"><input type="checkbox" id="rebuild">重新构建，跳过截图包缓存</label>
  <div class="actions dialog-actions"><button class="primary">加入队列</button></div></form>`,
   );
+  updateBatchBuildOptions($("#batch-form"));
 }
 const vals = (name) =>
   Array.from(
@@ -1978,7 +1990,7 @@ async function action(a) {
     }
     dialog(
       "批次生产",
-      `<form id="run-selected"><p class="hint">${esc(selectedBatchLabel())} · ${selectedPlatform.size} 个所选应用</p>${batchDeviceFields("batchDevice")}<p class="hint" id="queue-progress" role="status"></p><button class="primary">排队准备截图包</button></form>`,
+      `<form id="run-selected"><p class="hint">${esc(selectedBatchLabel())} · ${selectedPlatform.size} 个所选应用</p>${batchDeviceFields("batchDevice")}${flutterVersionField()}<p class="hint" id="queue-progress" role="status"></p><button class="primary">排队准备截图包</button></form>`,
     );
     return;
   }
@@ -2232,6 +2244,7 @@ document.addEventListener("submit", async (e) => {
       refreshCatalog = true;
     } else if (form.id === "run-selected") {
       const keys = [...selectedPlatform], devices = selectedBatchDevices("batchDevice");
+      const flutter_version = form.elements.flutter_version.value;
       const batchId = listViews.fusion.batch;
       const progress = $("#queue-progress");
       const projects = [], issues = [];
@@ -2251,7 +2264,7 @@ document.addEventListener("submit", async (e) => {
       if (!form.isConnected || !modal.open) return;
       progress.textContent = `正在创建 ${projects.length} 个任务，关闭窗口不会取消提交。`;
       const { ids } = projects.length
-        ? await api("/api/jobs", { projects, ...devices, whitepack_batch_id: batchId })
+        ? await api("/api/jobs", { projects, ...devices, flutter_version, whitepack_batch_id: batchId })
         : { ids: [] };
       for (const record of keys)
         if (!issues.some((issue) => issue.record === record)) selectedPlatform.delete(record);
@@ -2265,6 +2278,7 @@ document.addEventListener("submit", async (e) => {
       return;
     } else if (form.id === "binding-form") {
       const serial = $("#fusionSerial").value;
+      const flutter_version = form.elements.flutter_version.value;
       const batch = route() === "fusion" ? listViews.fusion.batch : "";
       const bound = await api("/api/fusion/bind", {
         record: form.dataset.record,
@@ -2272,7 +2286,7 @@ document.addEventListener("submit", async (e) => {
       });
       if (e.submitter?.dataset.mode === "run") {
         const r = await api("/api/jobs", {
-          projects: [bound.id], serial, whitepack_batch_id: batch,
+          projects: [bound.id], serial, flutter_version, whitepack_batch_id: batch,
         });
         selectedPlatform.delete(form.dataset.record);
         location.hash = "jobs/" + r.ids[0];
@@ -2312,9 +2326,13 @@ document.addEventListener("submit", async (e) => {
     } else if (form.id === "batch-form") {
       const projects = vals("project");
       if (!projects.length) throw Error("请至少选择一个应用");
+      const buildOptions = $("#batch-build-options").disabled ? {} : {
+        flutter_version: form.elements.flutter_version.value,
+      };
       const result = await api("/api/jobs", {
         projects,
         ...selectedBatchDevices("serial"),
+        ...buildOptions,
         rebuild: $("#rebuild").checked,
       });
       if (result.ids.length !== 1) {
@@ -2434,6 +2452,7 @@ document.addEventListener("change", async (e) => {
       updateListView(e.target.dataset.listSize, { pageSize: Number(e.target.value) });
     }
     if (e.target.id === "pmode") toggleSource();
+    if (e.target.matches('#batch-form input[name="project"]')) updateBatchBuildOptions(e.target.form);
     if (e.target.name === "shot") updateReviewSelection();
     if (e.target.closest("#modal") && (e.target.id === "serial" || e.target.id === "fusionSerial" || e.target.id === "batchDevice" || ["serial", "batchDevice"].includes(e.target.name))) updateDevicePlan();
     if (e.target.id === "recipe-file" && e.target.files[0])

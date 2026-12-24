@@ -15,7 +15,7 @@ from .analysis_evidence import (
 )
 from .analysis_model import send
 from .fusion_runtime import ANALYSIS_COMPACT_TOKENS, ANALYSIS_CONTEXT_TOKENS, ANALYSIS_MAX_TOKENS, ANALYSIS_REASONING_EFFORT
-from .models import Action, Recipe, Target, feedback_target
+from .models import DEFAULT_FLUTTER_VERSION, Action, Recipe, Target, feedback_target
 from .capture_experience import hints_for
 from .source_patches import startup_wrapper
 
@@ -129,27 +129,27 @@ def _direct_args(code, pairs, start):
         yield anchor, end
 
 
-@lru_cache(maxsize=1)
-def _material_icons():
+@lru_cache(maxsize=4)
+def _material_icons(flutter_version):
     from .build import flutter_path
 
-    path = flutter_path().parent.parent / "packages/flutter/lib/src/material/icons.dart"
+    path = flutter_path(flutter_version).parent.parent / "packages/flutter/lib/src/material/icons.dart"
     source = path.read_text(encoding="utf-8")
     return {name: f"icon:material_0x{int(codepoint, 16):x}" for name, codepoint in re.findall(
         r"\bstatic const IconData\s+(\w+)\s*=\s*IconData\(\s*(0x[0-9a-fA-F]+)\s*,\s*fontFamily:\s*'MaterialIcons'", source
     )}
 
 
-def _runtime_icon(name):
+def _runtime_icon(name, flutter_version):
     if name in _PROBE_ICONS:
         return f"icon:{name}"
     try:
-        return _material_icons().get(name)
+        return _material_icons(flutter_version).get(name)
     except (OSError, ValueError):
         return None
 
 
-def _indexed_main_tabs(source, code, pairs, containers):
+def _indexed_main_tabs(source, code, pairs, containers, flutter_version):
     """Match a navigation bar and a page list driven by the same state index."""
     bars = {
         "BottomNavigationBar": ("currentIndex", "onTap", "items"),
@@ -232,7 +232,7 @@ def _indexed_main_tabs(source, code, pairs, containers):
                 tab["label"] = label
             if icon and name in {"ResponsiveNavigationBar", "DotNavigationBar"}:
                 tab["icon"] = icon[1]
-                tab["runtime_icon"] = _runtime_icon(icon[1])
+                tab["runtime_icon"] = _runtime_icon(icon[1], flutter_version)
                 offset = end - len(code[begin:end].lstrip())
                 tab["declaration_line"] = code.count("\n", 0, offset) + 1
                 tab["declaration_column"] = offset - code.rfind("\n", 0, offset)
@@ -254,7 +254,7 @@ def _indexed_main_tabs(source, code, pairs, containers):
     return tabs, controls
 
 
-def navigation_evidence(source, labels):
+def navigation_evidence(source, labels, *, flutter_version=DEFAULT_FLUTTER_VERSION):
     """Extract links between visible controls, callbacks and routes from common Dart syntax."""
     source = source[:160_000]
     code = _NON_CODE.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), source)
@@ -267,7 +267,7 @@ def navigation_evidence(source, labels):
     widgets = re.findall(r"\bclass\s+([A-Za-z_]\w*)\s+extends\s+(?:StatefulWidget|StatelessWidget|ConsumerWidget|ConsumerStatefulWidget)\b", code)
     containers = [(m.start(), pairs[m.end()-1], m[1]) for m in
                   re.finditer(r"\b([A-Z]\w{0,80})\s*\(", code) if m.end()-1 in pairs]
-    main_tabs, tab_controls = _indexed_main_tabs(source, code, pairs, containers)
+    main_tabs, tab_controls = _indexed_main_tabs(source, code, pairs, containers, flutter_version)
     controls.extend(tab_controls)
     tab_locations = {(ctrl["line"], ctrl["column"]) for ctrl in tab_controls}
     for left, right, name in containers:
@@ -496,6 +496,7 @@ def evidence(config, *, extra_files=()):
     stable_refs = {}
     navigation_budget = 180_000
     overlay = config.get("capture_overlay")
+    flutter_version = config.get("flutter_version", DEFAULT_FLUTTER_VERSION)
     # Read groups of blobs to avoid starting Git separately for each Dart file.
     for p, s in _dart_sources(root, paths, entries):
         for match in STABLE_REF.finditer(s):
@@ -520,9 +521,9 @@ def evidence(config, *, extra_files=()):
         if literals and text_budget > 0:
             screens[p]=literals[:60];text_budget-=len(json.dumps(screens[p],ensure_ascii=False))
         if navigation_budget > 0:
-            routes = navigation_evidence(s, screens.get(p, ()))
+            routes = navigation_evidence(s, screens.get(p, ()), flutter_version=flutter_version)
             if overlay and p == overlay.path:
-                patched = navigation_evidence(overlay.updated.decode("utf-8"), screens.get(p, ()))
+                patched = navigation_evidence(overlay.updated.decode("utf-8"), screens.get(p, ()), flutter_version=flutter_version)
                 if patched.get("main_tabs"):
                     routes["main_tabs"] = patched["main_tabs"]
             if routes:
@@ -546,7 +547,7 @@ def evidence(config, *, extra_files=()):
     return proof
 
 
-def add_source_evidence(proof, path, source):
+def add_source_evidence(proof, path, source, *, flutter_version=DEFAULT_FLUTTER_VERSION):
     """Make an explicitly inspected Dart file available to recipe validation."""
     # Explicitly read files may be outside the first 170 files. Merge new reads
     # without turning conflicting types into a single trusted type.
@@ -563,7 +564,7 @@ def add_source_evidence(proof, path, source):
     proof["ambiguous_preference_keys"] = sorted(conflicts)
     proof["preference_keys"] = sorted(types)
     labels = source_labels(source)
-    routes = navigation_evidence(source, labels)
+    routes = navigation_evidence(source, labels, flutter_version=flutter_version)
     if not labels and not routes:
         return
     proof.setdefault("screens", {}).setdefault(path, labels[:60])
@@ -1698,10 +1699,12 @@ def analyze(config,base,report):
     request_profile = {"reasoning_effort": ANALYSIS_REASONING_EFFORT, "max_tokens": ANALYSIS_MAX_TOKENS,
                        "context_budget": ANALYSIS_CONTEXT_TOKENS, "compact_at": ANALYSIS_COMPACT_TOKENS,
                        "source_tools": bool(source), "conversation_version": 10}
-    scope = hashlib.sha256(json.dumps([config.get("fusion_id"), config.get("source"), config["commit"],
-                                      product["record"].get("app_name"),
-                                      getattr(config.get("source_debug_overlay"), "signature", None),
-                                      identity, channel.get("route_fingerprint"), request_profile],
+    scope_inputs = [config.get("fusion_id"), config.get("source"), config["commit"],
+                    product["record"].get("app_name"), getattr(config.get("source_debug_overlay"), "signature", None),
+                    identity, channel.get("route_fingerprint"), request_profile]
+    if config.get("flutter_version", DEFAULT_FLUTTER_VERSION) != DEFAULT_FLUTTER_VERSION:
+        scope_inputs.append(config["flutter_version"])
+    scope = hashlib.sha256(json.dumps(scope_inputs,
                                      sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     fingerprint_inputs = [scope, config["commit"], model, system, prompt, request_profile]
     if config.get("source_debug_overlay"):

@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 
 from studio import build, recovery
 from studio.capture import Device, PageWaitError
+from studio.common import read, save
 from studio.models import Action
 
 
@@ -111,6 +112,76 @@ class LocalDependencySnapshotTests(unittest.TestCase):
             self.assertFalse(entry.exists())
             self.assertTrue(sibling.exists())
 
+
+class FlutterVersionBuildTests(unittest.TestCase):
+    def test_incompatible_dart_sdk_is_rejected_before_snapshot_build(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "pubspec.yaml").write_text("environment:\n  sdk: '>=3.10.0 <4.0.0'\n")
+            config = {"root": str(root), "source": str(root), "commit": "a" * 40}
+            with patch("studio.build.run", return_value=b"environment:\n  sdk: '>=3.10.0 <4.0.0'\n"), \
+                    self.assertRaisesRegex(ValueError, "低于项目 pubspec 要求"):
+                build.validate_dart_sdk_compatibility(
+                    config, {"frameworkVersion": "3.29.3", "dartSdkVersion": "3.7.2"}
+                )
+
+    def test_explicit_version_drives_build_and_never_reuses_the_other_sdk_apk(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            cache = base / "fvm" / "versions"
+            versions = {}
+            for version in ("3.29.3", "3.44.8"):
+                sdk = cache / version
+                save(sdk / "bin/cache/flutter.version.json", {"frameworkVersion": version})
+                flutter = sdk / "bin" / ("flutter.bat" if build.os.name == "nt" else "flutter")
+                flutter.touch()
+                versions[str(flutter.resolve())] = version
+
+            original_fvmrc = '{"flutter":"old"}'
+            config = dict(mode="source", name="Demo", root=str(base), source=str(base), commit="a" * 40)
+            snapshots = []
+            commands = []
+
+            def snapshot(config, workspace, layout):
+                snapshots.append(workspace)
+                (workspace / "lib").mkdir(parents=True)
+                (workspace / ".fvmrc").write_text(original_fvmrc)
+
+            def flutter_build(args, **kwargs):
+                commands.append(args)
+                version = versions[args[0]]
+                workspace = kwargs["cwd"]
+                self.assertEqual(read(workspace / ".fvmrc")["flutter"], version)
+                apk = workspace / "build/app/outputs/flutter-apk/app-debug.apk"
+                apk.parent.mkdir(parents=True)
+                apk.write_bytes(version.encode())
+                return Mock(returncode=0)
+
+            with patch.object(build, "DATA", base), \
+                    patch.dict(build.os.environ, {"APPCAPTURE_FLUTTER_SDK": str(cache / "3.29.3"), "FVM_CACHE_PATH": str(cache)}), \
+                    patch.object(build, "snapshot_layout", return_value=(".", (".",))), \
+                    patch.object(build, "snapshot", side_effect=snapshot), \
+                    patch.object(build, "source_patch", return_value=None), \
+                    patch.object(build, "capture_source_patch", return_value=None), \
+                    patch.object(build, "local_pub_environment", return_value={}), \
+                    patch.object(build.build_network, "configure", return_value="测试网络"), \
+                    patch.object(build, "identify", return_value={"package": "com.demo.android", "debug": True}), \
+                    patch.object(build.page_size, "verify", return_value={}), \
+                    patch.object(build.subprocess, "run", side_effect=flutter_build):
+                legacy = build.produce(config, base / "legacy/bundle", lambda _: None)
+                selected = {**config, "flutter_version": "3.44.8"}
+                modern = build.produce(selected, base / "modern/bundle", lambda _: None)
+                reused = build.produce(selected, base / "reused/bundle", lambda _: None)
+
+            self.assertEqual([versions[args[0]] for args in commands], ["3.29.3", "3.44.8"])
+            self.assertEqual(legacy["flutter"]["frameworkVersion"], "3.29.3")
+            self.assertEqual(modern["flutter"]["frameworkVersion"], "3.44.8")
+            self.assertNotEqual(legacy["build_inputs"], modern["build_inputs"])
+            self.assertEqual(reused["sha256"], modern["sha256"])
+            self.assertTrue(reused["cache_hit"])
+            self.assertEqual(len(snapshots), 2)
+            for workspace in snapshots:
+                self.assertEqual((workspace / ".fvmrc").read_text(), original_fvmrc)
 
 
 class CrossRepoFallbackTests(unittest.TestCase):

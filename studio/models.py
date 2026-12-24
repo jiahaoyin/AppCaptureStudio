@@ -1,10 +1,13 @@
 import re
-from typing import Annotated, Literal
+from typing import Annotated, Literal, get_args
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 PageMarker = Annotated[str, Field(max_length=180)]
 PageMarkers = Annotated[list[PageMarker], Field(min_length=1, max_length=8)]
+FlutterVersion = Literal["3.29.3", "3.44.8"]
+FLUTTER_VERSIONS = get_args(FlutterVersion)
+DEFAULT_FLUTTER_VERSION = "3.29.3"
 FEEDBACK_PAGE = re.compile(r"\b(?:feedback|contact support)\b|意见反馈|用户反馈|问题反馈|反馈意见|提交反馈|联系我们|^反馈$", re.I)
 REPORT_ACTION = re.compile(
     r"\breport (?:this )?(?:content|post|comment|user|image|photo|item|abuse)\b"
@@ -151,5 +154,6 @@ class Batch(BaseModel):
     serial: str = ""
     serials: list[Annotated[str, Field(min_length=1, max_length=256)]] = Field(default_factory=list, max_length=64)
     rebuild: bool = False
+    flutter_version: FlutterVersion = DEFAULT_FLUTTER_VERSION
     whitepack_batch: str = Field(default="",max_length=80)
     whitepack_batch_id: str = Field(default="", max_length=200)

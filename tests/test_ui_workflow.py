@@ -62,6 +62,7 @@ class CaptureUITest(unittest.TestCase):
     def setUp(self):
         self.job = fixture()
         self.jobs = [self.job]
+        self.projects = []
         self.devices, self.avds, self.settings = [], [], {}
         self.posts, self.errors = [], []
         self.page = self.browser.new_page(viewport={"width": 1440, "height": 1050})
@@ -87,7 +88,7 @@ class CaptureUITest(unittest.TestCase):
         if path == "/api/environment":
             return route.fulfill(json=dict(devices=self.devices, settings=self.settings, avds={"profiles": self.avds}))
         if path == "/api/state":
-            return route.fulfill(json=dict(projects=[], jobs=self.jobs))
+            return route.fulfill(json=dict(projects=self.projects, jobs=self.jobs))
         if path == "/api/fusion/material-status":
             return route.fulfill(json={})
         if path == "/api/fusion":
@@ -143,7 +144,7 @@ class CaptureUITest(unittest.TestCase):
         expect(page.locator("#queue-results")).to_contain_text("源码缺失")
         expect(page.locator("#modal-body")).to_contain_text("其中 1 个已失败")
         expect(page.locator("#modal-body")).to_contain_text("未找到仓库")
-        self.assertEqual(self.posts[-1][1], {"projects": ["Demo", "Preflight"], "serial": "", "whitepack_batch_id": ""})
+        self.assertEqual(self.posts[-1][1], {"projects": ["Demo", "Preflight"], "serial": "", "whitepack_batch_id": "", "flutter_version": "3.29.3"})
         expect(page.locator(".fusion-choice:checked")).to_have_count(1)
         expect(page.locator('.fusion-choice[value="Unbound"]')).to_be_checked()
         page.locator('#queue-results a[href="#jobs/batch1"]').click()
@@ -156,6 +157,35 @@ class CaptureUITest(unittest.TestCase):
         page.locator("#resume-form .primary").click()
         expect(page.locator(".review-panel")).to_be_visible()
         self.assertEqual(self.posts[-1][1], {"serial": "usb-1", "operation": "auto"})
+
+    def test_build_version_is_sent_for_source_and_hidden_for_apk(self):
+        self.projects = [dict(id="src", name="源码项目", mode="source"), dict(id="apk", name="已有安装包", mode="apk")]
+        self.jobs = []
+        page = self.page
+        page.goto(BASE + "#projects")
+        page.locator('[data-act="batch"]').click()
+        apk = page.locator('input[name="project"][value="apk"]')
+        source = page.locator('input[name="project"][value="src"]')
+        version = page.get_by_label("Flutter 打包版本")
+        apk.check()
+        expect(version).to_be_hidden()
+        source.check()
+        expect(version).to_have_value("3.29.3")
+        version.select_option("3.44.8")
+        page.get_by_role("button", name="排队准备截图包").click()
+        expect(page.locator("#queue-results")).to_be_visible()
+        self.assertEqual(self.posts[-1][1]["flutter_version"], "3.44.8")
+
+    def test_platform_single_app_can_choose_the_other_sdk(self):
+        page = self.page
+        page.goto(BASE + "#fusion")
+        page.locator('[data-act="bind:Demo"]').click()
+        version = page.get_by_label("Flutter 打包版本")
+        expect(version).to_have_value("3.29.3")
+        version.select_option("3.44.8")
+        page.get_by_role("button", name="分析并准备截图包").click()
+        expect(page.locator("#modal")).to_be_hidden()
+        self.assertEqual(self.posts[-1][1]["flutter_version"], "3.44.8")
 
     def test_missing_page_retake_review_archive_and_sync_conflict(self):
         page = self.page

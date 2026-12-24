@@ -13,13 +13,13 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .build import (CAPTURE_FLUTTER_VERSION, FLUTTER_BUILD_COMPATIBILITY, PROBE_SIGNATURE,
+from .build import (FLUTTER_BUILD_COMPATIBILITY, PROBE_SIGNATURE,
                     flutter_path, identify, produce, restore, source_info)
 from . import agent, capture, preferences, recovery
 from .analysis_evidence import save_failure_frame, source_link
 from .capture import Device
 from .common import DATA, ROOT, read, save, sha
-from .models import Recipe, feedback_target
+from .models import DEFAULT_FLUTTER_VERSION, Recipe, feedback_target
 from .source_patches import (FRAMEIT_DEFINE, HUEFIX_DEFINE, JOINPIX_DEFINE, JOVELLE_DEFINE, PAWPAL_DEFINE,
                              TICKMO_HOME, capture_source_patch, source_patch)
 from .gallery import PickerError
@@ -112,7 +112,7 @@ def inputs(p):
     config["source"] = str(source)
     if p["mode"] == "source":
         config.update(source_info(source))
-        config["sdk"] = str(flutter_path().parent.parent)
+        config["sdk"] = str(flutter_path(config.get("flutter_version", DEFAULT_FLUTTER_VERSION)).parent.parent)
         if p["adapter"]:
             path = Path(p["adapter"])
             if not path.is_file() or path.suffix.lower() != ".dart":
@@ -187,6 +187,8 @@ def enqueue(batch):
             projects.append(json.loads(row[0]))
 
     def resolve(config):
+        if config.get("mode") == "source":
+            config["flutter_version"] = batch.flutter_version
         try:
             config = inputs(config)
             record = config.get("platform", {}).get("record", {})
@@ -1001,7 +1003,7 @@ def _prepare(job):
                 pending.get("route_revision") != _review_route_revision(config, review["revision"])):
             return _frozen_run(job, config, base, report, retake=True)
     if config["mode"] == "source":
-        sdk = str(flutter_path().parent.parent)
+        sdk = str(flutter_path(config.get("flutter_version", DEFAULT_FLUTTER_VERSION)).parent.parent)
         if config.get("sdk") != sdk:
             config["sdk"] = sdk
             with db() as c:

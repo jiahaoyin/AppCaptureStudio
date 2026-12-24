@@ -1,3 +1,4 @@
+import json
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -6,11 +7,51 @@ from unittest.mock import Mock, patch
 
 from httpx import RemoteProtocolError
 from PIL import Image
-from studio import avd, fusion, recovery, server, workflow
+from studio import avd, build_network, fusion, recovery, server, workflow
 from studio.common import save
 from studio.fusion_runtime import illustration_error
 from studio.models import Batch
 from studio.seeding import materialize
+
+
+class BuildProxyTests(TestCase):
+    def test_windows_port_changes_are_read_again_and_override_old_gradle_values(self):
+        with TemporaryDirectory() as directory:
+            data = Path(directory)
+            original = data / "global"
+            original.mkdir()
+            path = original / "gradle.properties"
+            properties = b"systemProp.https.proxyHost=127.0.0.1\nsystemProp.https.proxyPort=10808\norg.gradle.parallel=true\n"
+            path.write_bytes(properties)
+            with patch.object(build_network, "ON_WINDOWS", True), \
+                    patch.object(build_network, "_windows_settings", side_effect=[
+                        ("127.0.0.1:7897", "localhost;*.example.test"),
+                        ("127.0.0.1:7898", ""),
+                        ("", ""),
+                    ]), patch.object(build_network, "_reachable", return_value=True):
+                for port in (7897, 7898, None):
+                    env = {"GRADLE_USER_HOME": str(original)}
+                    message = build_network.configure(env, data)
+                    build_home = Path(env["GRADLE_USER_HOME"])
+                    values = dict(line.split("=", 1) for line in (build_home / "gradle.properties").read_text().splitlines() if "=" in line)
+                    self.assertEqual(values["org.gradle.parallel"], "true")
+                    if port:
+                        self.assertEqual(env["HTTPS_PROXY"], f"http://127.0.0.1:{port}")
+                        self.assertEqual(values["systemProp.https.proxyPort"], str(port))
+                        self.assertIn(str(port), message)
+                    else:
+                        self.assertNotIn("HTTPS_PROXY", env)
+                        self.assertEqual(values["systemProp.https.proxyHost"], "")
+                    self.assertIn("localhost", env["NO_PROXY"])
+            self.assertEqual(path.read_bytes(), properties)
+
+    def test_unavailable_windows_proxy_uses_reachable_process_value(self):
+        with patch.object(build_network, "_windows_settings", return_value=("127.0.0.1:10808", "")), \
+                patch.object(build_network, "_reachable", side_effect=lambda endpoint: endpoint[1] == 7897) as probe:
+            routes, _, message = build_network._resolve({"HTTPS_PROXY": "http://127.0.0.1:7897"})
+        self.assertEqual(routes, {"https": ("127.0.0.1", 7897)})
+        self.assertIn("系统代理不可用", message)
+        self.assertEqual(probe.call_count, 2)
 
 
 class ProducerSettingsTests(TestCase):
@@ -171,6 +212,26 @@ class ProducerSettingsTests(TestCase):
                                  [(name, '{"name":"' + name + '"}') for name in names])
             ids = workflow.enqueue(Batch(projects=names, serials=["avd:Pixel", "emulator-5554", "emulator-5566", "usb"]))
             self.assertEqual([workflow.get(key)["serial"] for key in ids], ["avd:Pixel", "usb", "avd:Pixel"])
+
+    def test_batch_pins_flutter_version_for_source_tasks_only(self):
+        with TemporaryDirectory() as directory, patch.object(workflow, "DATA", Path(directory)), \
+                patch.object(workflow, "source_info", return_value={"commit": "a" * 40}), \
+                patch.object(workflow, "flutter_path", side_effect=lambda version: Path(directory) / version / "bin/flutter.bat") as flutter, \
+                patch.object(workflow, "identify"):
+            workflow.init()
+            apk = Path(directory) / "source.apk"
+            apk.write_bytes(b"apk")
+            project = {"name": "Demo", "source": directory, "adapter": "", "document": ""}
+            with workflow.db() as conn:
+                conn.executemany("INSERT INTO projects VALUES (?,?)", [
+                    ("src", json.dumps({**project, "mode": "source"})),
+                    ("apk", json.dumps({**project, "mode": "apk", "source": str(apk)})),
+                ])
+            old, = workflow.enqueue(Batch(projects=["src"]))
+            new, original = workflow.enqueue(Batch(projects=["src", "apk"], flutter_version="3.44.8"))
+            configs = [json.loads(workflow.get(job)["config"]) for job in (old, new, original)]
+            self.assertEqual([config.get("flutter_version") for config in configs], ["3.29.3", "3.44.8", None])
+            self.assertEqual([call.args[0] for call in flutter.call_args_list], ["3.29.3", "3.44.8"])
 
     def test_unknown_or_ambiguous_avd_never_uses_usb(self):
         with patch.object(avd,'executable'),patch.object(avd,'saved_names',return_value=['Pixel']),patch.object(avd,'devices',return_value=[{'serial':'usb','state':'device'}]),patch.object(avd,'running',return_value={'Pixel':['emulator-5554','emulator-5556']}),patch.object(avd.subprocess,'Popen') as spawn:

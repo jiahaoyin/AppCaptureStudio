@@ -13,15 +13,15 @@ from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
 from .common import DATA, child, read, run, save, sha, tool
+from .models import DEFAULT_FLUTTER_VERSION, FLUTTER_VERSIONS
 from .source_patches import PAWPAL_APP, PAWPAL_DEMO, REPLACEABLE_SOURCE, capture_source_patch, source_patch
-from . import page_size
+from . import build_network, page_size
 
 ENTRY = "lib/appcapture_studio_entry.dart"
 ADAPTER = "lib/appcapture_studio_adapter.dart"
 WRAPPER = Path(__file__).with_name("capture_entry.dart").read_text(encoding="utf-8")
 PROBE_SIGNATURE = hashlib.sha256(WRAPPER.encode()).hexdigest()
 DEFAULT_ADAPTER = "Future<void> prepareCapture() async {}\n"
-CAPTURE_FLUTTER_VERSION = "3.29.3"
 FLUTTER_BUILD_COMPATIBILITY = "flutter-3.29-16k-picker-v3"
 # Keep the paths written by older versions so interrupted builds can still be restored.
 FLUTTER_BUILD_FILES = {
@@ -42,33 +42,34 @@ def source_info(path):
     return dict(source=str(source), root=str(root), commit=commit, dirty=dirty)
 
 
-def flutter_path():
+def flutter_path(version=DEFAULT_FLUTTER_VERSION):
     from .preferences import current
 
+    if version not in FLUTTER_VERSIONS:
+        raise ValueError(f"不支持的 Flutter 打包版本：{version}")
     filename = "flutter.bat" if os.name == "nt" else "flutter"
-    version = CAPTURE_FLUTTER_VERSION
     configured = os.environ.get("APPCAPTURE_FLUTTER_SDK") or current()["flutter_sdk"]
-    if configured:
-        candidates = [Path(configured).expanduser()]
-    else:
-        candidates = []
-        for variable in ("FVM_CACHE_PATH", "FVM_HOME"):
-            if location := os.environ.get(variable):
-                candidates.extend((Path(location) / version, Path(location) / "versions" / version))
-        candidates.append(Path.home() / "fvm" / "versions" / version)
-        if executable := shutil.which("flutter"):
-            candidates.append(Path(executable).parent.parent)
+    candidates = [Path(configured).expanduser()] if configured else []
+    for variable in ("FVM_CACHE_PATH", "FVM_HOME"):
+        if location := os.environ.get(variable):
+            cache = Path(location).expanduser()
+            candidates.extend((cache / version, cache / "versions" / version))
+    candidates.append(Path.home() / "fvm" / "versions" / version)
+    if executable := shutil.which("flutter"):
+        candidates.append(Path(executable).parent.parent)
     for root in candidates:
         exe = root / "bin" / filename
-        metadata = root / "bin/cache/flutter.version.json"
-        if exe.is_file() and metadata.is_file() and read(metadata).get("frameworkVersion") == version:
-            return exe.resolve()
-    if configured:
-        raise ValueError(f"已配置的 SDK 目录不是可用的 Flutter {version}：{configured}")
-    raise ValueError(f"工作站需要 Flutter {version}。请设置 APPCAPTURE_FLUTTER_SDK，或执行 fvm install {version}")
+        if exe.is_file():
+            try:
+                metadata = read(root / "bin/cache/flutter.version.json")
+                if isinstance(metadata, dict) and metadata.get("frameworkVersion") == version:
+                    return exe.resolve()
+            except (OSError, ValueError):
+                continue
+    raise ValueError(f"未找到可用的 Flutter {version}。请核对 SDK 路径，或执行 fvm install {version}")
 
 
-def flutter_build_edits(workspace):
+def flutter_build_edits(workspace, version=DEFAULT_FLUTTER_VERSION):
     updates = {}
     for name, key in ((".fvmrc", "flutter"), (".fvm/fvm_config.json", "flutterSdkVersion")):
         path = workspace / name
@@ -76,7 +77,7 @@ def flutter_build_edits(workspace):
             continue
         original = path.read_bytes()
         text = original.decode("utf-8")
-        text = re.sub(rf'("{key}"\s*:\s*")[^"]+', lambda match: match[1] + CAPTURE_FLUTTER_VERSION, text)
+        text = re.sub(rf'("{key}"\s*:\s*")[^"]+', lambda match: match[1] + version, text)
         updated = text.encode("utf-8")
         if updated != original:
             updates[name] = (original, updated)
@@ -311,6 +312,39 @@ def build_failure(log, offset):
     return reason[:1300] if reason else output[-1300:].strip()
 
 
+def _version_tuple(value):
+    match = re.match(r"\s*(\d+)\.(\d+)(?:\.(\d+))?", str(value or ""))
+    return tuple(int(part or 0) for part in match.groups()) if match else None
+
+
+def validate_dart_sdk_compatibility(config, flutter_metadata):
+    """Fail before snapshot/build when pubspec requires a newer Dart SDK."""
+    required = None
+    source = Path(config.get("source", ""))
+    root = Path(config.get("root", ""))
+    try:
+        # A queued checkout may be represented only by a Git tree in tests or
+        # a remote snapshot. In that case the normal pub step remains the
+        # authority and this fast preflight has nothing to inspect.
+        if not (source / "pubspec.yaml").is_file():
+            return
+        relative = source.relative_to(root).as_posix()
+        manifest = f"{relative}/pubspec.yaml" if relative != "." else "pubspec.yaml"
+        raw = run([tool("git"), "show", f"{config['commit']}:{manifest}"], root).decode("utf-8", "replace")
+        environment = re.search(r"(?ms)^environment:\s*(.*?)(?=^\S|\Z)", raw)
+        sdk = re.search(r"(?m)^\s*sdk:\s*[\"']?([^\"'\r\n]+)", environment[1] if environment else "")
+        lower = re.search(r">=\s*(\d+\.\d+(?:\.\d+)?)", sdk[1]) if sdk else None
+        required = lower[1] if lower else None
+    except (OSError, ValueError, KeyError):
+        return
+    actual = flutter_metadata.get("dartSdkVersion") if isinstance(flutter_metadata, dict) else None
+    if required and _version_tuple(actual) and _version_tuple(actual) < _version_tuple(required):
+        raise ValueError(
+            f"所选 Flutter {flutter_metadata.get('frameworkVersion', '未知')} 搭载 Dart {actual}，"
+            f"低于项目 pubspec 要求的 Dart {required}。请切换到兼容的 Flutter 打包版本后重试"
+        )
+
+
 def produce(config, bundle, report):
     bundle.mkdir(parents=True, exist_ok=True)
     apk = bundle / "capture.apk"
@@ -323,10 +357,13 @@ def produce(config, bundle, report):
             raise ValueError("APK 复制校验失败")
         result = dict(mode="apk", sha256=sha(apk), **identify(apk))
     else:
-        flutter = flutter_path()
+        requested_version = config.get("flutter_version", DEFAULT_FLUTTER_VERSION)
+        flutter = flutter_path(requested_version)
         layout = snapshot_layout(config)
-        version_file = flutter.parent / "cache/flutter.version.json"
-        version = read(version_file) if version_file.exists() else {"version":run([flutter, "--version"]).decode()}
+        version = read(flutter.parent / "cache/flutter.version.json")
+        if version.get("frameworkVersion") != requested_version:
+            raise ValueError(f"已选 Flutter {requested_version} 的 SDK 版本信息已变化，请检查安装目录")
+        validate_dart_sdk_compatibility(config, version)
         adapter = config.get("adapter_text") or DEFAULT_ADAPTER
         patch = capture_source_patch(config, source_patch(config))
         inputs = [config["root"],config["source"],config["commit"],str(flutter),version,WRAPPER,adapter,
@@ -370,7 +407,7 @@ def produce(config, bundle, report):
                 raise ValueError("应用已使用预留的注入文件名，已停止构建")
             journal = DATA / "recovery" / (base_workspace.name + ".json")
             recovery = dict(workspace=base_workspace.name, project_relative=layout[0] if layout[0] != "." else "", files={k:hashlib.sha256(v).hexdigest() for k,v in files.items()})
-            replacements = flutter_build_edits(workspace)
+            replacements = flutter_build_edits(workspace, requested_version)
             isar_updates = page_size.isar_edits(workspace)
             replacements.update(isar_updates)
             for overlay in (patch, *patch.additional) if patch else ():
@@ -413,7 +450,7 @@ def produce(config, bundle, report):
             try:
                 if patch:
                     report(f"正在启用 {config['name']} 截图专用启动")
-                report(f"正在使用 Flutter {CAPTURE_FLUTTER_VERSION} 构建隔离快照")
+                report(f"正在使用 Flutter {requested_version} 构建隔离快照")
                 for name, (_, content) in replacements.items():
                     write_source(child(workspace, name), content)
                 for name, content in files.items():
@@ -422,9 +459,13 @@ def produce(config, bundle, report):
                 log = bundle.parent / "build.log"
                 with log.open("ab") as stream:
                     log_offset = stream.tell()
-                    stream.write(f"\n--- Flutter {CAPTURE_FLUTTER_VERSION} Debug APK · {config['commit'][:12]} ---\n".encode("utf-8"))
+                    stream.write(f"\n--- Flutter {requested_version} Debug APK · {config['commit'][:12]} ---\n".encode("utf-8"))
                     stream.flush()
                     env = local_pub_environment(config["source"])
+                    network = build_network.configure(env, DATA)
+                    report(f"构建网络 · {network}")
+                    stream.write(f"构建网络 · {network}\n".encode("utf-8"))
+                    stream.flush()
                     options = dict(cwd=workspace, stdout=stream, stderr=subprocess.STDOUT, env=env,
                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                     args = [str(flutter), "build", "apk", "--debug", "--target", ENTRY]

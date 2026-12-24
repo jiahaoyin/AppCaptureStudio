@@ -16,10 +16,10 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import workflow as flow
-from .build import CAPTURE_FLUTTER_VERSION, flutter_path, source_info
+from .build import flutter_path, source_info
 from .capture import devices
 from .common import DATA, ROOT, read, save
-from .models import Batch, Project, ScreenshotReview
+from .models import DEFAULT_FLUTTER_VERSION, FLUTTER_VERSIONS, Batch, Project, ScreenshotReview
 from . import agent, cleanup, fusion, notifications
 
 UI_DIR = ROOT / "web"
@@ -363,20 +363,21 @@ def import_projects(projects: list[dict] = Body(embed=True)):
 
 @app.get("/api/environment")
 def environment():
-    from . import avd, preferences
+    from . import avd, build_network, preferences
     try:
         connected,error = devices(),""
     except (ValueError,OSError) as exc:
         connected,error = [],str(exc)
     try: virtual=avd.inventory(connected)
     except (ValueError,OSError) as exc:virtual={"profiles":[],"error":str(exc)}
-    try:
-        flutter = str(flutter_path())
-    except (ValueError, OSError) as exc:
-        flutter = str(exc)
+    tools = {"git": shutil.which("git"), "adb": shutil.which("adb"), "构建代理": build_network.status()}
+    for version in FLUTTER_VERSIONS:
+        try:
+            tools[f"Flutter {version}"] = str(flutter_path(version))
+        except (ValueError, OSError) as exc:
+            tools[f"Flutter {version}"] = str(exc)
     return dict(devices=connected,error=error,avds=virtual,settings=preferences.current(),
-                tools={"git":shutil.which("git"), f"Flutter {CAPTURE_FLUTTER_VERSION}":flutter, "adb":shutil.which("adb")},
-                flutter_version=CAPTURE_FLUTTER_VERSION,
+                tools=tools,flutter_version=DEFAULT_FLUTTER_VERSION,flutter_versions=FLUTTER_VERSIONS,
                 data=str(DATA),free_gb=round(shutil.disk_usage(DATA).free/2**30,1))
 
 
@@ -473,7 +474,7 @@ def job_detail(key):
     recipe = config.get("recipe") or (analysis or {}).get("recipe") or {}
     targets = [target for target in recipe.get("targets", []) if not flow.is_feedback(target)]
     attestation = base/"bundle/build_attestation.json"
-    package = read(attestation).get("package") if attestation.is_file() else None
+    build = read(attestation) if attestation.is_file() else {}
     log = base/"build.log"
     tail = ""
     if log.is_file():
@@ -502,7 +503,9 @@ def job_detail(key):
                 platform=config.get("platform",{}).get("record"),analysis=analysis,
                 recovery=flow.recovery_status(key),feishu=notifications.latest(key),
                 events=events,queue_position=queue_position,build_log=tail,has_build_log=log.is_file(),
-                sdk=config.get("sdk"),package=package,
+                sdk=config.get("sdk"),package=build.get("package"),
+                flutter_version=config.get("flutter_version", DEFAULT_FLUTTER_VERSION) if config.get("mode") == "source" else None,
+                built_flutter_version=(build.get("flutter") or {}).get("frameworkVersion"),
                 assets=read(base/"bundle/injection_plan.json").get("manifest",{}) if (base/"bundle/injection_plan.json").is_file() else {},
                 source_images=[n for n in read(base/"bundle/demo_manifest.json") if Path(n).suffix.lower() in {".png",".jpg",".jpeg",".webp"}] if (base/"bundle/demo_manifest.json").is_file() else [],
                 device=read(base/"device.json") if (base/"device.json").is_file() else None,whitepack_batch=config.get("whitepack_batch",""),
