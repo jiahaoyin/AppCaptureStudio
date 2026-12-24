@@ -80,9 +80,11 @@ class PageWaitError(ValueError):
 
 
 class CapturePresentationError(PageWaitError):
-    def __init__(self, reason, *, blocked_by=(), screen_labels=()):
+    def __init__(self, reason, *, blocked_by=(), screen_labels=(), picture_issue=None, snapshot=None):
         super().__init__((), screenshot=True, blocked_by=blocked_by, screen_labels=screen_labels)
         self.reason = reason
+        self.picture_issue = picture_issue
+        self.snapshot = snapshot
         self.args = (f"截图选题校验未通过 · {reason}",)
 
 
@@ -1087,7 +1089,8 @@ class Device:
             width,height = image.size
             thumb = thumbnail(image)
             if max(ImageStat.Stat(thumb).stddev) < 5:
-                raise CapturePresentationError("画面近乎纯色，需核实页面加载完成或更换可验收的截图目标")
+                raise CapturePresentationError("画面近乎纯色，需核实页面加载完成或更换可验收的截图目标",
+                                               picture_issue="near_blank", snapshot=data)
         folder.mkdir(parents=True, exist_ok=True)
         comparisons = folder.glob("*.png") if comparison_files is None else comparison_files
         for other in comparisons:
@@ -1100,7 +1103,8 @@ class Device:
                     prior_markers = set(prior.get("ready_markers", ())) if isinstance(prior, dict) else set()
                     current_markers = set((*target.ready_labels, *target.demo_ready))
                     if not prior_markers or prior_markers == current_markers:
-                        raise CapturePresentationError(f"与候选图 {other.stem.split('_')[0]} 高度相似")
+                        raise CapturePresentationError(f"与候选图 {other.stem.split('_')[0]} 高度相似",
+                                                       picture_issue="duplicate", snapshot=data)
         filename = target.id + "_" + uuid.uuid4().hex[:8] + ".png"
         (folder / filename).write_bytes(data)
         result = dict(file=filename, target=target.id, title=target.title, evidence=target.evidence, device_verified=True,

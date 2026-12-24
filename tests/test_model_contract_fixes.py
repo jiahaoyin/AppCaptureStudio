@@ -39,6 +39,72 @@ class CompilerTests(TestCase):
     def compile(self, raw, evidence=None, backend="none"):
         return planning.validate_plan(raw, evidence or proof(), backend, strict_source=True)
 
+    def test_invalid_fill_does_not_hide_independent_picker_and_tap_errors(self):
+        raw = sample()
+        raw["recipe"]["targets"][2]["steps"] = [
+            {"kind": "tap", "label": "Open editor"},
+            {"kind": "tap_if_present", "label": "Choose from Library"},
+            {"kind": "pick_image", "label": "sample.png"},
+            {"kind": "fill", "label": "Story", "value": "A" * 147},
+        ]
+        with self.assertRaises(planning.PlanValidationError) as error:
+            self.compile(raw)
+        issues = error.exception.issues
+        for term in ("文字过长", "缺少来源页面 before", "必须紧跟", "缺少应用已接收图片的 expect"):
+            self.assertTrue(any(term in issue for issue in issues), issues)
+
+    def test_empty_collection_requires_a_rendered_record(self):
+        path = "lib/collection.dart"
+        dart = """
+        Widget build(BuildContext context) => Scaffold(
+          appBar: AppBar(title: const Text('Saved')),
+          body: rows.isEmpty ? _empty() : ListView.builder(itemCount: rows.length),
+        );
+        Widget _empty() { return const Center(child: Text('No records here')); }
+        """
+        evidence = proof()
+        evidence["screens"][path] = ["Saved", "No records here"]
+        evidence["screens"]["lib/seed.dart"] = ["A sample record"]
+        evidence["empty_markers"] = {path: planning.source_empty_markers(dart)}
+        raw = sample()
+        target = raw["recipe"]["targets"][-1]
+        target.update(title="Saved items", evidence=path, ready=["No records here"], steps=[])
+        with self.assertRaisesRegex(ValueError, "源码中的空态"):
+            planning.validate_plan(raw, evidence, "none", strict_source=True, prefer_populated=True)
+        target["ready"] = ["Saved"]
+        with self.assertRaisesRegex(ValueError, "实际列表条目"):
+            planning.validate_plan(raw, evidence, "none", strict_source=True, prefer_populated=True)
+        target["demo_ready"] = ["A sample record"]
+        result, _, _ = planning.validate_plan(raw, evidence, "none", strict_source=True, prefer_populated=True)
+        self.assertIn("A sample record", result.targets[-1].ready_labels)
+
+    def test_approved_fallback_keeps_prefix_and_rejects_an_unlinked_route(self):
+        original, _, injection = self.compile(sample())
+        path = "lib/detail.dart"
+        evidence = proof()
+        evidence["screens"][path] = ["Detail"]
+        evidence["navigation_evidence"][path] = {"widgets": ["DetailPage"]}
+        proposal = {"replaces": "page-3", "target": {"id": "detail", "title": "Detail", "evidence": path,
+                    "ready": ["widget:DetailPage", "Detail"],
+                    "steps": [{"kind": "tap", "label": "Open detail", "before": ["Page 2"],
+                               "expect": ["widget:DetailPage", "Detail"]}]}}
+        resolved = planning.compile_capture_fallback(original, proposal, injection, evidence, "none", Mock())
+        _, combined = planning.compose_capture_fallback(original, resolved)
+        self.assertEqual(len(combined["targets"]), 4)
+        self.assertEqual(combined["targets"][:3], original.model_dump()["targets"][:3])
+        self.assertEqual(combined["targets"][-1]["id"], "detail")
+        proposal["target"]["steps"][0]["before"] = ["Unreachable"]
+        with self.assertRaisesRegex(ValueError, "来源页证据"):
+            planning.compile_capture_fallback(original, proposal, injection, evidence, "none", Mock())
+
+    def test_picture_failure_cannot_be_repaired_by_renaming_a_marker(self):
+        original, _, injection = self.compile(sample())
+        variant = original.model_copy(deep=True)
+        variant.targets[-1].ready = "A different marker"
+        obs = {"target": "page-3", "presentation_issue": "画面近乎纯色"}
+        with self.assertRaisesRegex(ValueError, "单改就绪标记"):
+            planning.validate_repair_progress(variant, injection, original.model_dump(), injection, obs)
+
     def test_gate_tab_expect_and_gallery_are_applied_without_mutating_the_response(self):
         raw, evidence = sample(), proof()
         gate_ref, toggle_ref = "source:lib/consent.dart:4:8", "source:lib/consent.dart:3:8"
@@ -286,6 +352,20 @@ class ModelInputTests(TestCase):
         self.assertIn("实际执行", self.requests[-1][0][-1]["content"])
         self.assertEqual(revised["recipe"]["targets"][0], initial["recipe"]["targets"][0])
         self.assertEqual(revised["recipe"]["targets"][1]["steps"][0]["anchor"], "This instance")
+
+    def test_device_patch_restores_entry_and_verified_targets(self):
+        initial = self.run_plan()
+        action = deepcopy(initial["recipe"]["targets"][3]["steps"][0])
+        action["label"] = "Correct tab"
+        self.responses = [{"recipe_patch": {"targets": [{"id": "page-3", "steps": [action]}]}}]
+        result = self.run_plan("repair", reference_recipe=initial["recipe"], reference_commit="abc",
+                               reference_injection=initial["injection"], reference_profile=initial["profile"],
+                               observations={"verified_prefix": ["page-0", "page-1", "page-2"], "target": "page-3",
+                                             "failure_kind": "transition_unconfirmed", "action": {"index": 1}})
+        self.assertEqual(result["retry_counts"], {"response": 0, "format": 0})
+        self.assertEqual(result["recipe"]["entry_ready"], initial["recipe"]["entry_ready"])
+        self.assertEqual(result["recipe"]["targets"][:3], initial["recipe"]["targets"][:3])
+        self.assertEqual(result["recipe"]["targets"][3]["steps"][0]["label"], "Correct tab")
 
     def test_repair_ignores_one_appended_target_and_keeps_existing_checkpoints(self):
         from studio import workflow

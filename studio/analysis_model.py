@@ -213,7 +213,10 @@ def send(operation, model, messages, *, source=None, image=None, trace, fixed_ta
             finalize = True
         closing_instruction = ""
         if finalize:
-            output = "包含 profile、recipe 和 injection 的完整 JSON 对象" if operation == "analyze" else "完整答复正文"
+            if preserve_targets:
+                output = "可应用到原配方的 JSON 修订对象"
+            else:
+                output = "包含 profile、recipe 和 injection 的完整 JSON 对象" if operation == "analyze" else "完整答复正文"
             closing_instruction = (
                 f"取证阶段已结束。根据已有证据输出{output}，保留有效内容并修正指定问题。"
             )

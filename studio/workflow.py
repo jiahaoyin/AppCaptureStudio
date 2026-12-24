@@ -788,12 +788,13 @@ def _apply_pending_repair(config, base, analysis, analyze, report, *, live_devic
                            conversation_base=base, conversation_fingerprint=analysis["fingerprint"],
                            source_debug_overlay=debug_overlay,
                            reference_recipe=reference,
+                           reference_profile=analysis.get("profile"),
                            reference_injection=injection,
                            reference_commit=config["commit"],
                            live_device=live_device,
                            capture_requirements=(config.get("capture_requirements") or "") + (
                                "\n设备核验已接管。调用 inspect_capture_screen 检查当前视口，必要时执行一次滚动或收键盘并读取结果。"
-                               "从失败步骤继续，移除执行当前动作无需成立的断言，返回完整可重放配方。"
+                               "从失败步骤继续，移除当前动作不需要的断言，返回可重放的配方修订。"
                                if live_device else ""
                            ),
                            repair_history=history),
@@ -880,7 +881,8 @@ def _check_package(config, meta):
         raise ValueError(f"构建包名 {meta.get('package')} 与白包记录 {expected} 不一致，已阻止安装，请核对源码和渠道")
 
 
-def _execution_contract(config, recipe, meta, injection, origin, policy, route_revision):
+def _execution_contract(config, recipe, meta, injection, origin, policy, route_revision, *,
+                        fallback_options=None, fallback=None):
     plan = recipe.model_dump()
     previous = config.get("execution_contract") or {}
     review = config.get("screenshot_review") or {}
@@ -889,8 +891,11 @@ def _execution_contract(config, recipe, meta, injection, origin, policy, route_r
     identity = _target_identity(plan)
     if previous and not revising and (
             required != previous["required_targets"] or _digest(identity) != previous["target_sha256"]):
-        raise ValueError("本轮目标与第一次执行不一致，请从审核中明确调整计划")
-    return {
+        if (not fallback or previous.get("fallback") or review
+                or fallback["from_plan_sha256"] != previous["plan_sha256"]
+                or previous.get("fallback_options", {}).get(fallback["from_target"]) != fallback["proposal_sha256"]):
+            raise ValueError("本轮目标与第一次执行不一致，请从审核中明确调整计划")
+    contract = {
         "schema_version": 1, "executor_version": CAPTURE_EXECUTOR_VERSION,
         "required_targets": required, "original_targets": previous.get("original_targets", required),
         "target_sha256": _digest(identity), "recipe_origin": origin, "repair_policy": policy,
@@ -900,6 +905,11 @@ def _execution_contract(config, recipe, meta, injection, origin, policy, route_r
         "attestation_sha256": _digest(meta),
         "route_revision": route_revision, "review_revision": review.get("revision"),
     }
+    if fallback_options:
+        contract["fallback_options"] = fallback_options
+    if fallback and not revising:
+        contract["fallback"] = fallback
+    return contract
 
 
 def _check_contract(config, bundle, *, retake=False):
@@ -912,8 +922,11 @@ def _check_contract(config, bundle, *, retake=False):
     plan = recipe.model_dump()
     meta = read(bundle / "build_attestation.json")
     decision = read(bundle / "injection_plan.json")["decision"] if config.get("fusion_id") else None
-    expected = _execution_contract(config, recipe, meta, decision, contract["recipe_origin"],
-                                   contract["repair_policy"], contract["route_revision"])
+    fallback = contract.get("fallback")
+    expected = _execution_contract(
+        config, recipe, meta, decision, contract["recipe_origin"], contract["repair_policy"], contract["route_revision"],
+        fallback_options=contract.get("fallback_options"), fallback=fallback,
+    )
     if retake:
         expected["review_revision"] = contract["review_revision"]
     # A new executor may still export an old, fully attested run; it cannot
@@ -921,8 +934,17 @@ def _check_contract(config, bundle, *, retake=False):
     expected["executor_version"] = contract.get("executor_version")
     if expected != contract or _digest(read(bundle / "capture_plan.json")) != contract["plan_sha256"]:
         raise ValueError("本批采集计划、注入或构建凭证已变更，请重新核对")
-    if (contract["required_targets"] != contract["original_targets"] and
-            not contract.get("review_revision")):
+    if fallback:
+        originals = contract["original_targets"]
+        index = fallback["index"]
+        if (type(index) is not int or not 0 <= index < len(originals)
+                or originals[index] != fallback["from_target"]
+                or fallback["to_target"] in originals
+                or contract["required_targets"] != [*originals[:index], fallback["to_target"], *originals[index + 1:]]
+                or fallback["picture_issue"] not in {"near_blank", "duplicate"}):
+            raise ValueError("备用页凭证与本批目标不一致")
+    elif (contract["required_targets"] != contract["original_targets"] and
+          not contract.get("review_revision")):
         raise ValueError("未经审核不能替换原始截图目标")
     _check_package(config, meta)
     return recipe, meta, decision
@@ -981,6 +1003,47 @@ def _analysis_matches(analysis, document_sha):
             and analysis.get("compiled_sha256") == _digest([analysis.get("recipe"), analysis.get("injection")]))
 
 
+def _prepare_fallback(config, base, analysis, recipe, injection, proof, report):
+    from .analysis_evidence import SourceFiles
+    from .planning import compile_capture_fallback, compose_capture_fallback, recipe_evidence_files
+    from .seeding import storage_backend
+
+    previous = config.get("execution_contract", {})
+    applied = previous.get("fallback")
+    request_path = base / "capture-fallback.json"
+    if not request_path.is_file():
+        return recipe, applied
+    if applied and _digest(_target_identity(recipe.model_dump())) == previous["target_sha256"]:
+        return recipe, applied
+    request = read(request_path)
+    plan_sha = _digest(recipe.model_dump())
+    target_id = request["from_target"]
+    proposal = next((item for item in analysis.get("fallbacks", ()) if item["replaces"] == target_id), None)
+    if (not proposal or plan_sha != request["from_plan_sha256"]
+            or (applied or previous)["from_plan_sha256" if applied else "plan_sha256"] != plan_sha
+            or previous.get("fallback_options", {}).get(target_id) != _digest(proposal)
+            or previous.get("injection_sha256") != _digest(injection)
+            or request["picture_issue"] not in {"near_blank", "duplicate"}):
+        raise ValueError("备用页与本批执行凭证或素材不一致，请从审核中调整计划")
+    if request.get("proposal_sha256") != _digest(proposal):
+        raise ValueError("备用页路线已发生变化")
+    if any(shot.get("target") == target_id and candidate_path(base, shot) for shot in shots(base)):
+        raise ValueError("原目标已通过采集，停止自动替换")
+    if proof is None:
+        from .planning import evidence
+
+        proof = evidence(config)
+    source = SourceFiles(config, proof)
+    index, variant = compose_capture_fallback(recipe, proposal)
+    source.index_evidence(recipe_evidence_files({"recipe": variant}))
+    storage = storage_backend(config["source"], config["commit"])
+    proposal = compile_capture_fallback(recipe, proposal, injection, proof, storage, source)
+    _, variant = compose_capture_fallback(recipe, proposal)
+    fallback = {**request, "index": index, "to_target": proposal["target"]["id"]}
+    report(f"采用已核验备用页 · {recipe.targets[index].title} → {proposal['target']['title']}", "analysis")
+    return Recipe.model_validate(variant), fallback
+
+
 def _prepare(job):
     job_id = job["id"]
     base = folder(job)
@@ -1018,6 +1081,8 @@ def _prepare(job):
     origin = "manual"
     policy = "manual"
     injection = None
+    fallback_options = None
+    fallback = None
     if config.get("fusion_id"):
         origin, policy = "model", "model"
         dedicated = getattr(patch, "dart_define", None)
@@ -1158,6 +1223,10 @@ def _prepare(job):
                  # of being mistaken for the same route forever.
                  analysis.get("compiled_sha256") if analysis else None],
             ).encode()).hexdigest()
+            prior_contract = config.get("execution_contract") or {}
+            if (prior_contract.get("fallback") and pending.get("fingerprint") == analysis["fingerprint"]
+                    and pending.get("route_revision") == prior_contract["route_revision"]):
+                route_revision = prior_contract["route_revision"]
             stale_repair = pending.get("execution_recipe") and pending.get("route_revision") != route_revision
             if stale_repair and verified_path:
                 report("采集配方或截图入口已更新，保留历史失败记录并重新验证", "analysis")
@@ -1188,7 +1257,9 @@ def _prepare(job):
                         analysis = {**analysis, "validation_warnings": warnings}
                         save(cached, analysis)
                         report(f"执行前核对发现 {len(warnings)} 项静态提示，继续设备验收", "analysis")
-                if not stale_repair:
+                waiting_for_fallback = ((base / "capture-fallback.json").is_file() and not prior_contract.get("fallback")
+                                        and not guidance_id)
+                if not stale_repair and not waiting_for_fallback:
                     analysis = _apply_pending_repair(config, base, analysis, analyze, report)
                     if pending.get("execution_recipe") and pending.get("route_revision") == route_revision:
                         origin = "model:repair"
@@ -1217,13 +1288,25 @@ def _prepare(job):
             injection = {**injection, "preferences": [
                 pref for pref in injection.get("preferences", []) if pref["key"] != "sorbloomdatadisclosurevxhpmwflag"
             ]}
+        if not reviewing and policy == "model" and origin in {"model", "model:repair"} and not guidance_id:
+            previous = config.get("execution_contract", {})
+            fallback_options = {
+                item["replaces"]: _digest(item) for item in analysis.get("fallbacks", ())
+            }
+            bound_recipe, fallback = _prepare_fallback(config, base, analysis, bound_recipe, injection, route_evidence, report)
+            if fallback:
+                fallback_options = previous.get("fallback_options")
+                if route_revision != previous.get("route_revision") or not previous.get("fallback"):
+                    route_revision = _digest([route_revision, fallback])
+                origin = "model:fallback"
         recipe_config = bound_recipe.model_dump()
         # Check before expensive generation, not just at delivery. Manual changes
         # are accepted only through one explicit review revision.
         previous = config.get("execution_contract", {})
         if previous and not (review.get("decision") == "revise"
                              and review.get("revision") != previous.get("review_revision")):
-            if _digest(_target_identity(recipe_config)) != previous["target_sha256"]:
+            if (_digest(_target_identity(recipe_config)) != previous["target_sha256"]
+                    and not (fallback and fallback["from_plan_sha256"] == previous["plan_sha256"])):
                 raise ValueError("自动回修改变目标，请从审核中明确调整计划")
         from .seeding import materialize
         report(f"截图计划已确认，共 {len(recipe_config['targets'])} 个功能页面")
@@ -1306,7 +1389,8 @@ def _prepare(job):
          source_commit=config.get("commit"),apk_sha256=meta["sha256"],
          document=config.get("doc_text",""),targets=[dict(id=t.id,title=t.title,evidence=t.evidence) for t in recipe.targets]))
     config["recipe"] = recipe.model_dump()
-    contract = _execution_contract(config, recipe, meta, injection, origin, policy, route_revision)
+    contract = _execution_contract(config, recipe, meta, injection, origin, policy, route_revision,
+                                   fallback_options=fallback_options, fallback=fallback)
     config["execution_contract"] = contract
     save(bundle / "execution_contract.json", contract)
     if analysis:
@@ -1317,6 +1401,7 @@ def _prepare(job):
             "model_plan_sha256": _digest(analysis["recipe"]), "plan_sha256": contract["plan_sha256"],
             "model_injection_sha256": _digest(analysis["injection"]), "injection_sha256": contract["injection_sha256"],
             "analysis_fingerprint": analysis["fingerprint"],
+            **({"fallback": fallback} if fallback else {}),
         })
         analysis = dict(analysis, injection=injection)
     with db() as c:
@@ -1439,7 +1524,7 @@ def _capture_attempt(job, config, recipe, meta, media, analysis, patch, route_re
             app_permission = (observed_package in capture.PERMISSION_CONTROLLERS
                               and device.permission_request_owner(observed_package) == meta["package"])
             if observed_package == meta["package"] or app_permission:
-                snapshot = device.adb("exec-out", "screencap", "-p", timeout=8)
+                snapshot = getattr(exc, "snapshot", None) or device.adb("exec-out", "screencap", "-p", timeout=8)
                 exc.frame = save_failure_frame(base, snapshot)
         except (OSError, ValueError) as frame_error:
             logger.info("Failure screenshot unavailable for %s: %s", job_id, type(frame_error).__name__)
@@ -1489,6 +1574,7 @@ def _capture_attempt(job, config, recipe, meta, media, analysis, patch, route_re
                     "candidate_count": exc.candidate_count,
                     "candidates": list(exc.candidates),
                     "presentation_issue": incident["presentation_issue"],
+                    "picture_issue": getattr(exc, "picture_issue", None),
                     "visible_labels": [label[:180] for label in dict.fromkeys(exc.screen_labels)][:40],
                     "screen_state": screen, "state_labels": state_labels,
                     "foreground": exc.observed_foreground, "signature": signature,
@@ -1545,6 +1631,11 @@ def _capture_attempt(job, config, recipe, meta, media, analysis, patch, route_re
         repair_policy = config.get("execution_contract", {}).get("repair_policy", "model" if analysis else "manual")
         special_recipe = repair_policy != "model"
         target = next((candidate for candidate in recipe.targets if candidate.id == getattr(exc, "target", None)), None)
+        if (analysis and not special_recipe and operation == "auto" and config.get("mode") == "source"
+                and target and target.id not in current and not revision and observed_package == meta["package"]
+                and _request_capture_fallback(config, base, target, exc, device)):
+            report(f"「{target.title}」画面未通过，已锁定备用路线并保留已验截图", "capture")
+            return True
         escalation = base / "live-repair.json"
         if (analysis and not special_recipe and operation == "auto" and config.get("mode") == "source"
                 and isinstance(exc, capture.PageWaitError) and (exhausted or repeated)
@@ -1607,6 +1698,44 @@ def _capture_attempt(job, config, recipe, meta, media, analysis, patch, route_re
         # The pending repair is durable. If its provider is temporarily down,
         # the next worker attempt resumes it before resource generation.
         return True
+
+
+def _request_capture_fallback(config, base, target, failure, device):
+    from io import BytesIO
+
+    from PIL import Image, ImageChops, ImageStat
+
+    contract = config.get("execution_contract") or {}
+    proposal_sha = contract.get("fallback_options", {}).get(target.id)
+    picture_issue = getattr(failure, "picture_issue", None)
+    frame = getattr(failure, "frame", None)
+    path = base / "capture-fallback.json"
+    if (not proposal_sha or contract.get("fallback") or path.is_file() or not frame
+            or picture_issue not in {"near_blank", "duplicate"}):
+        return False
+    try:
+        # photograph() already verified the target. Compare the actual frame
+        # with a new capture instead of repeating UI Automator's idle wait.
+        # Foreground, keyboard and pixel checks still guard the second frame.
+        device.foreground()
+        if device.keyboard_visible():
+            return False
+        second = device.adb("exec-out", "screencap", "-p", timeout=8)
+        device.foreground()
+        with Image.open(BytesIO(failure.snapshot)) as first, Image.open(BytesIO(second)) as current:
+            if first.size != current.size:
+                return False
+            initial, confirmed = capture.thumbnail(first), capture.thumbnail(current)
+            if max(ImageStat.Stat(ImageChops.difference(initial, confirmed)).mean) >= 2:
+                return False
+            if picture_issue == "near_blank" and max(ImageStat.Stat(confirmed).stddev) >= 5:
+                return False
+    except (OSError, ValueError):
+        return False
+    save(path, {"from_plan_sha256": contract["plan_sha256"], "from_target": target.id,
+                "proposal_sha256": proposal_sha, "picture_issue": picture_issue,
+                "reason": failure.reason, "frame": frame})
+    return True
 
 
 def _retake_can_replay(recipe, target_id):

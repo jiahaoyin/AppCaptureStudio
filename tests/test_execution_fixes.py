@@ -4,8 +4,11 @@ import os
 import tempfile
 import unittest
 import zipfile
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import Mock, patch
+
+from PIL import Image
 
 from studio import capture, workflow as flow
 from studio.common import read, save, sha
@@ -64,6 +67,81 @@ class ExecutionBoundary(unittest.TestCase):
         self.config = json.loads(flow.get("job")["config"])
         self.recipe = Recipe.model_validate(self.config["recipe"])
         self.meta = read(self.base / "bundle/build_attestation.json")
+
+    def test_confirmed_picture_failure_registers_one_fallback_and_seals_the_new_route(self):
+        original = self.config["execution_contract"]
+        original["fallback_options"] = {"view-3": "approved-route"}
+        image = BytesIO()
+        Image.new("RGB", (320, 640), "white").save(image, "PNG")
+        failure = capture.CapturePresentationError("画面近乎纯色", picture_issue="near_blank", snapshot=image.getvalue())
+        failure.frame = {"sha256": "failure-image"}
+        device = Mock()
+        device.keyboard_visible.return_value = False
+        device.adb.return_value = image.getvalue()
+        self.assertTrue(flow._request_capture_fallback(self.config, self.base, self.recipe.targets[-1], failure, device))
+        self.assertFalse(flow._request_capture_fallback(self.config, self.base, self.recipe.targets[-1], failure, device))
+
+        replacement = self.recipe.model_copy(deep=True)
+        replacement.targets[-1].id = "backup"
+        replacement.targets[-1].title = "Backup"
+        replacement.targets[-1].evidence = "lib/backup.dart"
+        receipt = {**read(self.base / "capture-fallback.json"), "index": 3, "to_target": "backup"}
+        contract = flow._execution_contract(
+            self.config, replacement, self.meta, None, "model:fallback", "model", "backup-route",
+            fallback_options=original["fallback_options"], fallback=receipt,
+        )
+        self.config.update(recipe=replacement.model_dump(), execution_contract=contract)
+        bundle = self.base / "bundle"
+        save(bundle / "execution_contract.json", contract)
+        save(bundle / "capture_plan.json", replacement.model_dump())
+        recipe, _, _ = flow._check_contract(self.config, bundle)
+        self.assertEqual(recipe.targets[-1].id, "backup")
+        old_keys = flow._capture_keys(self.recipe, self.meta["sha256"], {}, [], "test")
+        new_keys = flow._capture_keys(replacement, self.meta["sha256"], {}, [], "test")
+        self.assertEqual({k: old_keys[k] for k in ("view-0", "view-1", "view-2")},
+                         {k: new_keys[k] for k in ("view-0", "view-1", "view-2")})
+
+    def test_non_visual_failure_or_keyboard_never_enables_fallback(self):
+        self.config["execution_contract"]["fallback_options"] = {"view-3": "approved-route"}
+        device = Mock()
+        device.keyboard_visible.return_value = True
+        for issue in (None, "duplicate"):
+            error = capture.CapturePresentationError("rejected", picture_issue=issue)
+            error.frame = {"sha256": "failure-image"}
+            self.assertFalse(flow._request_capture_fallback(self.config, self.base, self.recipe.targets[-1], error, device))
+        self.assertFalse((self.base / "capture-fallback.json").exists())
+        device.adb.assert_not_called()
+
+    def test_resuming_fallback_does_not_require_a_second_replacement(self):
+        before = self.config["execution_contract"]
+        self.config.update(source="fixture", root="fixture")
+        evidence = "lib/backup.dart"
+        plan = self.recipe
+        new_target = {"id": "backup", "title": "Backup", "evidence": evidence,
+                      "ready": ["widget:BackupPage", "Some record"],
+                      "steps": [{"kind": "tap", "label": "Details", "before": ["Heading 2"],
+                                 "expect": ["widget:BackupPage", "Some record"]}]}
+        proposal = {"replaces": "view-3", "target": new_target}
+        fallback_options = {"view-3": flow._digest(proposal)}
+        decision = {"reason": "fixture", "resources": [], "preferences": []}
+        before.update(fallback_options=fallback_options, injection_sha256=flow._digest(decision))
+        save(self.base / "candidates.json", flow.shots(self.base)[:3])
+        request = {"from_plan_sha256": before["plan_sha256"], "from_target": "view-3",
+                   "proposal_sha256": flow._digest(proposal), "picture_issue": "near_blank"}
+        save(self.base / "capture-fallback.json", request)
+        proof = {"screens": {evidence: ["Some record"]}, "assets": [], "preference_keys": [],
+                 "navigation_evidence": {evidence: {"widgets": ["BackupPage"]}}}
+        analysis = {"fallbacks": [proposal]}
+        with patch("studio.seeding.storage_backend", return_value="none"), patch("studio.analysis_evidence.SourceFiles"):
+            revised, receipt = flow._prepare_fallback(self.config, self.base, analysis, plan, decision, proof, Mock())
+            self.config["execution_contract"] = flow._execution_contract(
+                self.config, revised, self.meta, decision, "model:fallback", "model", "backup",
+                fallback_options=fallback_options, fallback=receipt,
+            )
+            resumed, same_receipt = flow._prepare_fallback(self.config, self.base, analysis, plan, decision, proof, Mock())
+        self.assertEqual(revised, resumed)
+        self.assertEqual(receipt, same_receipt)
+        self.assertEqual([shot["target"] for shot in flow.shots(self.base)], ["view-0", "view-1", "view-2"])
 
     def test_control_verbs_never_shadow_legal_page_ids(self):
         self.assertIsNone(flow._retake_target("auto"))

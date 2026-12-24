@@ -15,7 +15,7 @@ from .analysis_evidence import (
 )
 from .analysis_model import send
 from .fusion_runtime import ANALYSIS_COMPACT_TOKENS, ANALYSIS_CONTEXT_TOKENS, ANALYSIS_MAX_TOKENS, ANALYSIS_REASONING_EFFORT
-from .models import DEFAULT_FLUTTER_VERSION, Action, Recipe, Target, feedback_target
+from .models import DEFAULT_FLUTTER_VERSION, Action, Recipe, Target, feedback_target, marker_list
 from .capture_experience import hints_for
 from .source_patches import startup_wrapper
 
@@ -36,6 +36,12 @@ ready 用一个独有的可见页面标记，或同时可见的少量标记组�
 Action 为 {kind:tap或tap_if_present或back或fill或pick_image或swipe或hide_keyboard,label:操作目标,value:仅fill时用英文}。点击填写实际控件文字或探针支持的 icon: 标识。填写使用 TextField 的 hintText 或 labelText。swipe 的 label 用 up/down/left/right/lower-left/lower-right，后两种用于下半屏的水平分页区。back 和 hide_keyboard 的 label 留空。pick_image 的 label 引用素材文件名。从业务入口连续执行所有 targets。历史配方用于参考，verified_prefix 以外的动作和目标按当前源码与设备证据核验。不操作账号、购买、发送消息。复用应用已有样例。需要播放等非空演示状态时准备应用可消费的资源，持久化只使用源码实际键。无法可靠导航的页面写入 limits。输出声明式配方，源码变更只可选择平台提供的启动方案。'''
 NAVIGATION_POLICY = """按 navigation_evidence 中的控件回调、路由目标和选择器调用推导每一步实际打开的页面。源码中出现一段文字只说明存在该文字。Checkbox 与旁边的 RichText/TextSpan 是不同控件。存在状态条件时，核对前置操作能否实际定位。对于 PageView、轮播和滚动列表，只使用同一视口可见的就绪标记；跨视口查找时，先列出有源码依据的滑动步骤，禁止等待两张轮播卡片或列表远端内容同时出现。pickImage/pickMultiImage 直接打开系统选图，选图前插入其他应用页面需要路由证据。若设备仍显示首启页，优先修正启动前置条件和实际导航。"""
 PRESENTATION_POLICY = """截图优先覆盖不同的主业务 Tab。先用 navigation_evidence 的 main_tabs、控件回调及实际页面内容找出可达、内容明显不同的主页面。每个有展示价值的主 Tab 优先取一张，通常先从启动所在的业务 Tab 拍起；用各 Tab 的页面组件或独有文字验收实际切换。筛选、排序、同一布局的相邻条目和纯设置页不自动占名额。首次规划时，四张已覆盖主要功能即可；第五张有独立展示价值或操作员明确要求时才安排，例如展示不同的处理结果。少于四张时，可选有明显界面变化的编辑、详情、预览、成品或不同处理效果。保留 4～5 张目标。举报表单、更多操作小菜单、确认弹窗不能作为截图目标，普通业务报告页面可以。截图步骤按实际导航顺序排列，每个目标可从上一个目标重放。历史配方只优先复用符合本规则的目标与路线。"""
+POPULATED_TARGET_POLICY = (
+    "首轮优先选择有实际内容的业务画面。检查目标源码的 isEmpty 分支及数据来源。"
+    "屏蔽、点赞、收藏等依赖用户行为的集合，不选择默认空态。已有内置样例，或路线先完成实际收藏等操作时，"
+    "使用目标页内出现的具体记录或结果验收。页面标题及底栏标签不能证明集合有内容。"
+    "优先用已有内容的详情、预览或结果页补足张数；不要为凑图对真实内容执行屏蔽、举报或发布。"
+)
 RESOURCE_POLICY = '''图片编辑、拼贴、裁剪、滤镜等工具若有从相册导入的源码依据，应准备能展示对应功能的完整输入照片。
 优先使用本应用仓库中符合用途、受众和视觉风格的原始照片，排除图标、截图和界面装饰。没有合适原图时，使用 kind=illustration、独立的英文 PNG 文件名和可直接生图的 text。
 从当前应用的定位、受众和本次截图要展示的实际功能出发，设计有辨识度的具体主体、使用场景、构图、光线和色彩。不同应用应有与各自用途相称的画面差异，避免套用通用人像或通用风景构图。应用名不能代替画面描述。
@@ -685,6 +691,43 @@ def source_labels(source):
     return list(labels)
 
 
+def source_empty_markers(source):
+    """Find literal text rendered by the first branch of a list's isEmpty check."""
+    code = _NON_CODE.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), source)
+    branches = list(re.finditer(
+        rf"\b{_IDENTIFIER}\.isEmpty\s*\?\s*(?:const\s+)?({_IDENTIFIER})\s*\(", code
+    ))
+    branches += list(re.finditer(
+        rf"\bif\s*\(\s*{_IDENTIFIER}\.isEmpty\s*\)\s*(?:\{{\s*)?return\s+(?:const\s+)?({_IDENTIFIER})\s*\(", code
+    ))
+    if not branches:
+        return []
+    pairs = _dart_pairs(code)
+    spans = []
+    for branch in branches:
+        opening = branch.end() - 1
+        if opening not in pairs:
+            continue
+        body = re.search(rf"\bWidget\s+{re.escape(branch[1])}\s*\([^()]*\)\s*(\{{|=>)", code)
+        if body and body[1] == "{" and body.end() - 1 in pairs:
+            spans.append((body.end(), pairs[body.end() - 1]))
+        elif not body:
+            spans.append((branch.start(1), pairs[opening] + 1))
+        else:
+            expression = re.match(rf"\s*(?:const\s+)?{_IDENTIFIER}\s*\(", code[body.end():])
+            if expression and (start := body.end() + expression.end() - 1) in pairs:
+                spans.append((body.end(), pairs[start] + 1))
+    markers = []
+    for begin, end in spans:
+        for text in re.finditer(r"\bText\s*\(", code[begin:end]):
+            first = next(_direct_args(code, pairs, begin + text.end() - 1), None)
+            if first:
+                literal = re.fullmatch(r"""\s*(['"])([^'"\x24\\\r\n]{2,140})\1\s*""", source[slice(*first)])
+                if literal and not SENSITIVE.search(literal[2]):
+                    markers.append(literal[2].strip())
+    return list(dict.fromkeys(markers))[:12]
+
+
 def evidence(config, *, extra_files=()):
     root, entries, paths = source_entries(config)
     eligible_files = len(paths)
@@ -693,6 +736,7 @@ def evidence(config, *, extra_files=()):
     theme_colors = {}
     navigation = {}
     stable_refs = {}
+    empty_markers = {}
     navigation_budget = 180_000
     overlay = config.get("capture_overlay")
     flutter_version = config.get("flutter_version", DEFAULT_FLUTTER_VERSION)
@@ -707,6 +751,9 @@ def evidence(config, *, extra_files=()):
         for key, types in preference_types(s).items():
             pref_types.setdefault(key, set()).update(types)
         literals = source_labels(s)
+        if ".isEmpty" in s:
+            if markers := source_empty_markers(s):
+                empty_markers[p] = markers
         colors = {}
         sample_theme = len(theme_colors) < 8 and THEME_PATH.search(p)
         if sample_theme:
@@ -740,7 +787,8 @@ def evidence(config, *, extra_files=()):
                  index_coverage={"eligible_dart_files": eligible_files, "scanned_dart_files": len(paths),
                                  "indexed_screens": len(screens), "indexed_navigation": len(navigation),
                                  "eligible_assets": len(assets), "listed_assets": min(200, len(assets))},
-                 theme_colors=theme_colors, navigation_evidence=navigation, stable_refs=stable_refs)
+                 theme_colors=theme_colors, navigation_evidence=navigation, stable_refs=stable_refs,
+                 empty_markers=empty_markers)
     if extra_files:
         SourceFiles(config, proof).index_evidence(extra_files)
     return proof
@@ -763,6 +811,8 @@ def add_source_evidence(proof, path, source, *, flutter_version=DEFAULT_FLUTTER_
     proof["ambiguous_preference_keys"] = sorted(conflicts)
     proof["preference_keys"] = sorted(types)
     labels = source_labels(source)
+    if ".isEmpty" in source and (markers := source_empty_markers(source)):
+        proof.setdefault("empty_markers", {})[path] = markers
     routes = navigation_evidence(source, labels, flutter_version=flutter_version)
     if not labels and not routes:
         return
@@ -870,10 +920,6 @@ class TabCoverageError(ValueError):
     def __init__(self, message, diagnostics=None):
         self.diagnostics = diagnostics or {}
         super().__init__(message)
-
-
-class RouteContinuityError(ValueError):
-    pass
 
 
 def validate_tab_coverage(recipe, proof, *, verified_prefix=()):
@@ -1073,7 +1119,7 @@ class IconLocatorError(SourceLocatorError):
         super().__init__(f"「{stage}」第 {index} 步找不到图标动作「{label}」对应的可执行源码定位")
 
 
-def recipe_error(exc):
+def recipe_errors(exc):
     labels = {
         "summary": "配方摘要", "targets": "截图目标", "id": "标识", "title": "标题",
         "ready": "就绪标记", "evidence": "源码依据", "setup": "业务准备（setup）", "steps": "操作步骤",
@@ -1109,7 +1155,20 @@ def recipe_error(exc):
         name = " / ".join(f"第 {item+1} 项" if isinstance(item, int) else labels.get(item, str(item))
                           for item in field) or "配方"
         errors.setdefault(name, description)
-    return "；".join(f"{name}：{description}" for name, description in list(errors.items())[:5])
+    return [f"{name}：{description}" for name, description in errors.items()]
+
+
+class PlanValidationError(ValueError):
+    def __init__(self, issues):
+        issues = list(dict.fromkeys(issues))
+        self.issues = issues[:24]
+        if len(issues) > len(self.issues):
+            self.issues.append(f"另有 {len(issues) - len(self.issues)} 项，修订后继续校验")
+        super().__init__("；".join(self.issues))
+
+
+class RouteContinuityError(PlanValidationError):
+    pass
 
 
 def validation_note(warnings, rule, message):
@@ -1139,9 +1198,11 @@ def _compile_advisory(recipe, warnings, name, validator, *args, **kwargs):
 
 def _check_executable_fields(data, injection):
     """Pydantic's default extra=ignore must not silently discard a model action."""
+    issues = []
+
     def fields(value, allowed, path):
         if isinstance(value, dict) and (extra := set(value) - set(allowed)):
-            raise ValueError(f"{path} 包含不支持的执行字段：{', '.join(sorted(extra))}")
+            issues.append(f"{path} 包含不支持的执行字段：{', '.join(sorted(extra))}")
 
     def actions(steps, path):
         if isinstance(steps, list):
@@ -1153,16 +1214,16 @@ def _check_executable_fields(data, injection):
         fields(pref, ("key", "type", "value"), f"injection.preferences[{i}]")
     for i, resource in enumerate(injection.get("resources", [])):
         fields(resource, ("name", "kind", "source", "text", "delivery"), f"injection.resources[{i}]")
-    if not isinstance(data, dict):
-        return
-    fields(data, Recipe.model_fields, "recipe")
-    for key in ("startup_steps", "setup"):
-        actions(data.get(key), f"recipe.{key}")
-    if isinstance(data.get("targets"), list):
-        for index, target in enumerate(data["targets"]):
-            fields(target, Target.model_fields, f"recipe.targets[{index}]")
-            if isinstance(target, dict):
-                actions(target.get("steps"), f"recipe.targets[{index}].steps")
+    if isinstance(data, dict):
+        fields(data, Recipe.model_fields, "recipe")
+        for key in ("startup_steps", "setup"):
+            actions(data.get(key), f"recipe.{key}")
+        if isinstance(data.get("targets"), list):
+            for index, target in enumerate(data["targets"]):
+                fields(target, Target.model_fields, f"recipe.targets[{index}]")
+                if isinstance(target, dict):
+                    actions(target.get("steps"), f"recipe.targets[{index}].steps")
+    return issues
 
 
 def _check_markers(recipe):
@@ -1184,7 +1245,7 @@ def _check_markers(recipe):
 
 
 def validate_plan(raw, proof, storage, *, verified_prefix=(), warnings=None, strict_source=False,
-                  previous_recipe=None):
+                  previous_recipe=None, prefer_populated=False):
     warnings = warnings if warnings is not None else []
     if not isinstance(raw, dict):
         raise ValueError("模型应返回包含画像、配方和注入清单的对象")
@@ -1242,8 +1303,7 @@ def validate_plan(raw, proof, storage, *, verified_prefix=(), warnings=None, str
 
     validate_injection(injection, storage)
     recipe_data = raw.get("recipe")
-    if strict_source:
-        _check_executable_fields(recipe_data, injection)
+    field_issues = _check_executable_fields(recipe_data, injection) if strict_source else []
     if isinstance(recipe_data, dict):
         def action_data(actions):
             if not isinstance(actions, list):
@@ -1265,7 +1325,10 @@ def validate_plan(raw, proof, storage, *, verified_prefix=(), warnings=None, str
     try:
         recipe = Recipe.model_validate(recipe_data)
     except ValidationError as exc:
-        raise ValueError(recipe_error(exc)) from None
+        independent = _raw_action_issues(recipe_data) if strict_source else []
+        raise PlanValidationError([*field_issues, *recipe_errors(exc), *independent]) from None
+    if field_issues:
+        raise PlanValidationError([*field_issues, *_raw_action_issues(recipe_data)])
     normalize_duplicate_demo_markers(recipe, verified_prefix=verified_prefix, warnings=warnings)
     normalize_keyboard_transitions(recipe, verified_prefix=verified_prefix, warnings=warnings)
     if strict_source:
@@ -1400,7 +1463,53 @@ def validate_plan(raw, proof, storage, *, verified_prefix=(), warnings=None, str
         validate_action_contract(recipe, previous_recipe=previous_recipe)
         _check_markers(recipe)
         recipe = Recipe.model_validate(recipe.model_dump())
+    if prefer_populated:
+        validate_populated_targets(recipe, proof)
     return recipe, profile, injection
+
+
+def validate_populated_targets(recipe, proof, *, targets=None):
+    """Reject a proven empty branch or an unverified state-dependent collection."""
+    selected = set(targets) if targets is not None else {target.id for target in recipe.targets}
+    evidence = proof.get("empty_markers", {})
+    collection = re.compile(
+        r"block(?:ed|list|zone)|blacklist|favou?rit|bookmark|starred|saved|liked|crowned|屏蔽|黑名单|收藏|点赞",
+        re.I,
+    )
+    known_labels = {label.casefold().strip() for labels in proof["screens"].values() for label in labels}
+    prepared = {label.casefold().strip() for action in recipe.setup for label in (action.expect or ())}
+    save_action = re.compile(r"\b(?:save|like|favorite|favourite|bookmark|star)\b|收藏|点赞", re.I)
+    issues = []
+    for target in recipe.targets:
+        prepared.update(label.casefold().strip() for action in target.steps if action.kind == "tap"
+                        and save_action.search(action.label) and action.label.casefold() in known_labels
+                        for label in (action.expect or ()))
+        if target.id not in selected:
+            continue
+        empty = {label.casefold() for label in evidence.get(target.evidence, ())}
+        if not empty:
+            continue
+        if any(label.casefold() in empty for label in (*target.ready_labels, *target.demo_ready)):
+            issues.append(f"「{target.title}」的就绪条件指向源码中的空态；请改用有内容的页面，或先准备数据并验收实际记录")
+            continue
+        if not collection.search(f"{target.title} {target.evidence}"):
+            continue
+        chrome = {label.casefold().strip() for label in proof["screens"].get(target.evidence, ())}
+        chrome.update({"saved", "liked", "blocked", "favorites", "favourites", "bookmarks", "starred", "收藏", "点赞", "屏蔽"})
+        content = [label for label in (*target.ready_labels, *target.demo_ready)
+                   if not label.startswith(("widget:", "source:", "icon:", "key:", "semantics:", "enabled:"))
+                   and label.casefold() not in chrome and label.casefold() in known_labels | prepared]
+        if not content:
+            issues.append(f"「{target.title}」有源码空态，需准备可用内容并用实际列表条目验收，或选择有内容的其他页面")
+        else:
+            # Unlike optional presentation evidence, the row must actually appear.
+            required = list(dict.fromkeys([*target.ready_labels, *content]))
+            if len(required) > 8:
+                issues.append(f"「{target.title}」需在最多 8 个就绪标记内保留至少一个可见记录")
+            else:
+                target.ready = required
+    if issues:
+        raise PlanValidationError(issues)
 
 
 def normalize_indexed_tab_actions(recipe, proof, *, verified_prefix, warnings):
@@ -1467,6 +1576,83 @@ def normalize_indexed_tab_actions(recipe, proof, *, verified_prefix, warnings):
                             f"「{target.title}」第 {index} 步期望进入 {tab['page']}，"
                             f"已按源码将底栏入口「{action.label}」校正为「{tab['label']}」")
             action.label = tab["label"]
+
+
+def compose_capture_fallback(recipe, proposal):
+    """Replace one slot and, when needed, the navigation to its immediate successor."""
+    if not isinstance(proposal, dict) or set(proposal) - {"replaces", "target", "next_steps"}:
+        raise ValueError("备用页需要 replaces、target，可附 next_steps")
+    index = next((i for i, t in enumerate(recipe.targets) if t.id == proposal.get("replaces")), None)
+    if index is None or not isinstance(proposal.get("target"), dict):
+        raise ValueError("备用页必须对应一个已选目标")
+    variant = recipe.model_dump()
+    variant["targets"][index] = deepcopy(proposal["target"])
+    if "next_steps" in proposal:
+        if index + 1 == len(recipe.targets) or not isinstance(proposal["next_steps"], list):
+            raise ValueError("next_steps 只用于备用页之后紧接的目标")
+        variant["targets"][index + 1]["steps"] = deepcopy(proposal["next_steps"])
+    variant["summary"] = "、".join(str(target.get("title", "")) for target in variant["targets"])
+    return index, variant
+
+
+def compile_capture_fallback(recipe, proposal, injection, proof, storage, source):
+    index, variant = compose_capture_fallback(recipe, proposal)
+    prefix = [target.id for target in recipe.targets[:index]]
+    compiled, _, decision = validate_plan(
+        {"recipe": variant, "injection": injection}, proof, storage, strict_source=True,
+        previous_recipe=recipe, verified_prefix=prefix,
+    )
+    source.validate_references(compiled, decision)
+    old, new = recipe.targets[index], compiled.targets[index]
+    if (new.id in {target.id for target in recipe.targets} or not new.steps
+            or new.evidence in {target.evidence for target in recipe.targets}
+            or new.evidence not in proof["navigation_evidence"]):
+        raise ValueError("备用页需要独立的标识、页面源码及可执行路线")
+    owners = set(proof["navigation_evidence"][new.evidence].get("widgets", ()))
+    if not any(marker.startswith("widget:") and marker[7:] in owners for marker in new.ready_labels):
+        page_text = {label.casefold() for label in proof["screens"].get(new.evidence, ())}
+        if len({label.casefold() for label in new.ready_labels} & page_text) < 2:
+            raise ValueError("备用页需要当前源码中的页面组件或两个独有可见标记")
+    if decision != injection:
+        raise ValueError("备用页必须沿用本批素材和演示数据")
+    adjusted = [new.id]
+    if "next_steps" in proposal:
+        adjusted.append(compiled.targets[index + 1].id)
+    validate_populated_targets(compiled, proof, targets=adjusted)
+    baseline = recipe.model_dump()
+    compiled_data = compiled.model_dump()
+    if any(compiled_data[key] != value for key, value in baseline.items() if key not in {"summary", "targets"}):
+        raise ValueError("备用页不能改动首启与准备步骤")
+    for i, (before, after) in enumerate(zip(recipe.targets, compiled.targets)):
+        if i != index:
+            omit = {"steps"} if i == index + 1 and "next_steps" in proposal else set()
+            if before.model_dump(exclude=omit) != after.model_dump(exclude=omit):
+                raise ValueError("备用页只能替换一个目标及修订紧接目标的导航")
+    def markers(values):
+        return {value.casefold().strip() for value in (values or ())}
+
+    start = recipe.targets[index - 1].ready_labels if index else (
+        recipe.setup_ready or (recipe.setup[-1].expect if recipe.setup else recipe.entry_ready)
+    )
+    if not markers(start) & markers(new.steps[0].before):
+        raise ValueError("备用页的首步缺少与上一页共用的来源页证据")
+    if index + 1 < len(compiled.targets):
+        following = compiled.targets[index + 1]
+        needed = following.steps[0].before if following.steps else following.ready_labels
+        if not markers(new.ready_labels) & markers(needed):
+            raise ValueError("备用页缺少通向后续目标的页面证据")
+    route_steps = [*new.steps]
+    if "next_steps" in proposal:
+        route_steps.extend(compiled.targets[index + 1].steps)
+    if any(action.kind in {"pick_image", "fill"} or re.search(
+        r"\b(?:publish|submit|post|block|report|delete|send|remove|buy|pay)\b|发布|提交|屏蔽|举报|删除|发送|购买",
+        action.label, re.I,
+    ) for action in route_steps):
+        raise ValueError("备用路线只使用已准备页面及可核验的浏览动作")
+    result = {"replaces": old.id, "target": new.model_dump()}
+    if "next_steps" in proposal:
+        result["next_steps"] = compiled_data["targets"][index + 1]["steps"]
+    return result
 
 
 def _bind_runtime_tab(action, navigation):
@@ -1617,38 +1803,77 @@ def validate_startup_controls(recipe, proof):
             raise SourceLocatorError(f"首启进入业务页应点击已证实的控件「{label}」，请核对同意前置动作与 {reference}")
 
 
+def _required_action_issues(groups):
+    """Check independent action rules even when other fields failed schema validation."""
+    issues = []
+    for title, steps in groups:
+        if not isinstance(steps, list):
+            continue
+        for index, action in enumerate(steps):
+            if not isinstance(action, dict):
+                continue
+            prior = steps[index - 1] if index and isinstance(steps[index - 1], dict) else {}
+            following = steps[index + 1] if index + 1 < len(steps) and isinstance(steps[index + 1], dict) else {}
+            kind = action.get("kind")
+            where = f"「{title}」第 {index + 1} 步"
+            if kind == "pick_image":
+                if prior.get("kind") != "tap":
+                    issues.append(f"{where}选图必须紧跟打开系统相册的 tap")
+                if not action.get("expect"):
+                    issues.append(f"{where}选图缺少应用已接收图片的 expect")
+                else:
+                    before, expect = (marker_list(value) for value in (prior.get("before"), action["expect"]))
+                    if all(isinstance(value, list) and value and all(isinstance(item, str) for item in value)
+                           for value in (before, expect)) and set(expect) <= set(before):
+                        issues.append(f"{where}选图后的证据在选图前已存在")
+            elif kind == "tap":
+                if not action.get("before"):
+                    label = action.get("label")
+                    label = label[:180] if isinstance(label, str) else ""
+                    issues.append(f"{where}点击「{label}」缺少来源页面 before")
+                if following.get("kind") == "pick_image" and action.get("expect"):
+                    issues.append(f"{where}打开系统相册后应直接执行 pick_image")
+    return issues
+
+
+def _raw_action_issues(recipe):
+    if not isinstance(recipe, dict):
+        return []
+    groups = [("首启", recipe.get("startup_steps")), ("业务准备", recipe.get("setup"))]
+    if isinstance(recipe.get("targets"), list):
+        groups.extend((str(target.get("title") or target.get("id") or f"截图目标 {index}")[:80], target.get("steps"))
+                      for index, target in enumerate(recipe["targets"], 1) if isinstance(target, dict))
+    return _required_action_issues(groups)
+
+
 def validate_action_contract(recipe, *, previous_recipe=None):
     """Check new model plans before sending critical transitions to the device."""
     groups = [("首启", recipe.startup_steps, recipe.entry_ready), ("业务准备", recipe.setup, recipe.setup_ready),
               *((target.title, target.steps, target.ready_labels) for target in recipe.targets)]
+    issues = _required_action_issues((title, [action.model_dump() for action in steps])
+                                      for title, steps, _ in groups)
     for title, steps, ready in groups:
         for index, action in enumerate(steps):
             following = steps[index + 1] if index + 1 < len(steps) else None
-            if action.kind == "pick_image":
-                if not index or steps[index - 1].kind != "tap":
-                    raise ValueError(f"「{title}」第 {index + 1} 步选图必须紧跟打开系统相册的 tap")
-                if not action.expect:
-                    raise ValueError(f"「{title}」第 {index + 1} 步选图缺少应用已接收图片的 expect")
-                if index and steps[index - 1].before and set(action.expect) <= set(steps[index - 1].before):
-                    raise ValueError(f"「{title}」第 {index + 1} 步选图后的证据在选图前已存在")
-                continue
             if action.kind not in {"tap", "back"}:
                 continue
-            if action.kind == "tap" and not action.before:
-                raise ValueError(f"「{title}」第 {index + 1} 步点击「{action.label}」缺少来源页面 before")
             if action.kind == "tap" and following and following.kind == "pick_image":
-                if action.expect:
-                    raise ValueError(f"「{title}」第 {index + 1} 步打开系统相册后应直接执行 pick_image")
                 continue
             if not action.expect and (action.kind == "tap" or not following):
                 expected = following.before if following and not following.skip_if else ready if not following else None
                 if not expected or set(expected) <= set(action.before or ()):
-                    raise ValueError(f"「{title}」第 {index + 1} 步缺少可验证的结果 expect")
-                action.expect = list(expected)
+                    issues.append(f"「{title}」第 {index + 1} 步缺少可验证的结果 expect")
+                else:
+                    action.expect = list(expected)
+    if issues:
+        # Route continuity needs the independent action fields above to be
+        # complete before it can tell the model which transition to change.
+        raise PlanValidationError(issues)
     validate_route_continuity(recipe, previous_recipe)
 
 
 def validate_route_continuity(recipe, previous_recipe=None):
+    issues = []
     old_targets = {target.id: target for target in previous_recipe.targets} if previous_recipe else {}
     old_entries = {}
     if previous_recipe:
@@ -1672,7 +1897,7 @@ def validate_route_continuity(recipe, previous_recipe=None):
         inherited_page = normalized(old_start)
         stale_entry = bool(inherited_page & before and start.isdisjoint(before) and start.isdisjoint(inherited_page))
         if conflicting_widget or before.intersection(normalized(excluded)) or stale_entry:
-            raise RouteContinuityError(
+            issues.append(
                 f"{where}衔接不成立。上一段停在「{' / '.join(sorted(start))}」，"
                 f"下一步要求「{' / '.join(sorted(before))}」。请同步修订到达下一页的动作、before 和 expect。"
             )
@@ -1710,6 +1935,8 @@ def validate_route_continuity(recipe, previous_recipe=None):
                 check(last.expect, target.ready_labels, f"「{target.title}」最后一步到拍摄页面",
                       old_start=old_target.steps[-1].expect if old_target and old_target.steps else ())
         ready, preceding_title, excluded = target.ready_labels, target.title, target.ready_excludes
+    if issues:
+        raise RouteContinuityError(issues)
 
 
 def validate_repair_prefix(recipe, injection, previous_recipe, previous_injection, verified_prefix):
@@ -1758,9 +1985,7 @@ def validate_repair_progress(recipe, injection, previous_recipe, previous_inject
                 return [(step.kind, step.label, step.value, step.stable_ref, step.source_ref, step.match_index,
                          step.within, step.anchor, step.reveal, step.skip_if) for step in target.steps]
 
-            if (old.evidence == updated.evidence and visual_actions(old) == visual_actions(updated)
-                    and not (str(observation["presentation_issue"]).startswith("画面近乎纯色")
-                             and old.ready_labels != updated.ready_labels)):
+            if old.evidence == updated.evidence and visual_actions(old) == visual_actions(updated):
                 raise ValueError("截图画面校验失败，须更换截图目标或改变实际操作，单改就绪标记无法改变画面")
             return
         action = observation.get("action") or {}
@@ -1848,6 +2073,43 @@ def _target_identities(targets):
     return [(target.id, target.title, target.evidence) for target in targets]
 
 
+def compose_device_repair(raw, previous, previous_injection, previous_profile, observation):
+    """Apply a model patch to the actual compiled route and preserve omitted frozen fields."""
+    if not isinstance(raw, dict):
+        return raw
+    fields = ("entry_ready", "entry_excludes", "startup_steps", "startup_patch", "setup", "setup_ready")
+    if "recipe_patch" not in raw:
+        if observation.get("verified_prefix") and isinstance(raw.get("recipe"), dict):
+            protected = fields if observation.get("failure_kind") != "demo_not_ready" else fields[:4]
+            restored = {key: previous[key] for key in protected if key in previous}
+            return {**raw, "recipe": {**restored, **raw["recipe"]}}
+        return raw
+    patch = raw["recipe_patch"]
+    if "recipe" in raw or not isinstance(patch, dict):
+        raise ValueError("设备回修应单独提供 recipe_patch 对象，或返回完整 recipe")
+    if set(patch) - {"summary", "targets", *fields}:
+        raise ValueError("recipe_patch 包含不支持的配方字段")
+    targets = patch.get("targets", [])
+    if not isinstance(targets, list):
+        raise ValueError("recipe_patch.targets 必须是目标修订数组")
+    combined = deepcopy(previous)
+    combined.update({key: value for key, value in patch.items() if key != "targets"})
+    by_id = {target["id"]: target for target in combined["targets"]}
+    seen = set()
+    allowed = {"id", "steps", "ready", "ready_excludes", "demo_ready", "skip_steps_if_ready"}
+    for update in targets:
+        if not isinstance(update, dict) or set(update) - allowed:
+            raise ValueError("目标修订仅支持 id、steps 和页面就绪条件")
+        target_id = update.get("id")
+        if not isinstance(target_id, str) or target_id not in by_id or target_id in seen:
+            raise ValueError("目标修订必须引用唯一的原配方 ID")
+        seen.add(target_id)
+        by_id[target_id].update(update)
+    return {**raw, "recipe": combined,
+            "profile": raw.get("profile", previous_profile),
+            "injection": raw.get("injection", previous_injection)}
+
+
 def _repair_contract(recipe, injection, previous, previous_injection, observation, proof, strict, warnings):
     if not previous:
         if strict:
@@ -1907,6 +2169,10 @@ def analyze(config,base,report):
     agent_context = config.get("agent_context") or {}
     source = SourceFiles(config, proof) if config.get("source") and config.get("root") else None
     strict_source = config.get("mode") == "source"
+    prefer_populated = strict_source and not (
+        config.get("observations") or config.get("reference_recipe")
+        or config.get("capture_requirements") or agent_context.get("operator_guidance")
+    )
     reference = config.get("reference_recipe") if config.get("reference_commit") == config["commit"] else None
     if strict_source and config.get("observations") and not reference:
         raise ValueError("设备回修需要同一提交的实际执行配方，不能引用其他应用或旧版本")
@@ -2034,6 +2300,28 @@ def analyze(config,base,report):
             outbound["attempt_history"] = source.document("attempts", "本批历史复验", supplied["attempt_history"])
     prompt=json.dumps(outbound,ensure_ascii=False)
     system = "\n".join((INSTRUCTIONS, NAVIGATION_POLICY, PRESENTATION_POLICY))
+    if prefer_populated:
+        system += "\n" + POPULATED_TARGET_POLICY
+        if source:
+            system += (
+                "\n可在 JSON 顶层提供 fallbacks 数组，最多两项。"
+                '每项为 {"replaces":"原目标ID","target":完整Target,"next_steps":可选的下一个目标的新动作数组}。'
+                "备用页占用被替换目标的原位置，不增加张数。给出已取证且有内容的不同页面，"
+                "从该位置上一页直接重放，复用本批素材，不导入新素材，不改业务数据。无可靠路线时省略。"
+            )
+    value_schema = Action.model_json_schema()["properties"]["value"]
+    system += (
+        f"\nfill.value 长度上限为 {value_schema['maxLength']} 个字符，"
+        "仅使用英文字母、数字、空格及 . , / -。提交前一次核对全部 before、expect、素材引用。"
+        "打开系统相册的必经按钮使用 tap，紧接 pick_image；pick_image.expect 必须是导入后新增的可见证据。"
+    )
+    if strict_source and config.get("observations"):
+        system += (
+            "\n设备回修优先返回 recipe_patch。示例为 "
+            '{"recipe_patch":{"targets":[{"id":"原目标ID","steps":[],"ready":["页面标记"]}]}}。'
+            "steps 若提交则填写该目标完整的动作数组；省略未改字段及已验目标。平台从真实执行配方恢复冻结内容。"
+            "仅有实际变化时附 injection。也可返回保持冻结字段的完整 recipe。"
+        )
     system += (
         "\ndocument_info 指定本次唯一产品说明，preview_truncated 时通过 full_text 补读；"
         "index_coverage 是抽样范围，不代表仓库完整清单。首屏摘要未列出的控件和资产可用工具核实。"
@@ -2064,7 +2352,10 @@ def analyze(config,base,report):
     )
     if source:
         system += "\n" + SOURCE_POLICY
-    system += "\n最终答复必须是包含 profile、recipe 和 injection 的完整 JSON 对象，即使本轮只修订一个动作。"
+    if strict_source and config.get("observations"):
+        system += "\n最终答复必须是单个 JSON 对象，提交 recipe_patch 或完整配方。"
+    else:
+        system += "\n最终答复必须是包含 profile、recipe 和 injection 的完整 JSON 对象。"
     if agent_context.get("operator_guidance"):
         system += (
             "\napplication_conversation.operator_guidance 是操作员明确标记给生产的要求，按顺序读取，"
@@ -2148,13 +2439,17 @@ def analyze(config,base,report):
     conversation_path = conversation_dir / (fingerprint + ".json")
     path=base/'analysis.json'
     def compile_response(raw):
+        if strict_source and config.get("observations") and reference:
+            raw = compose_device_repair(raw, reference, supplied.get("previous_injection", {}),
+                                        config.get("reference_profile"), config["observations"])
         if source:
             source.index_evidence(recipe_evidence_files(raw))
         warnings = []
         previous = Recipe.model_validate(reference) if reference else None
         recipe, profile, injection = validate_plan(
             raw, proof, storage, verified_prefix=verified_prefix, warnings=warnings,
-            strict_source=strict_source, previous_recipe=previous if config.get("observations") else None)
+            strict_source=strict_source, previous_recipe=previous if config.get("observations") else None,
+            prefer_populated=prefer_populated)
         if strict_source:
             if config.get("observations") and previous and "previous_injection" in supplied:
                 injection = _normalize_device_repair(recipe, injection, previous, supplied["previous_injection"], warnings)
@@ -2170,7 +2465,19 @@ def analyze(config,base,report):
         if config.get("observations"):
             _repair_contract(recipe, injection, reference, supplied.get("previous_injection", {}),
                              config["observations"], proof, strict_source, warnings)
-        return recipe, profile, injection, warnings
+        fallbacks = []
+        proposals = raw.get("fallbacks")
+        if prefer_populated and source and isinstance(proposals, list):
+            for proposal in proposals[:2]:
+                try:
+                    _, variant = compose_capture_fallback(recipe, proposal)
+                    source.index_evidence(recipe_evidence_files({"recipe": variant}))
+                    candidate = compile_capture_fallback(recipe, proposal, injection, proof, storage, source)
+                    if all(item["replaces"] != candidate["replaces"] for item in fallbacks):
+                        fallbacks.append(candidate)
+                except (ValueError, TypeError, OSError):
+                    validation_note(warnings, "fallback", "有备用页未通过源码或路线核验，主配方继续执行")
+        return recipe, profile, injection, warnings, fallbacks
 
     reusable = config.get("fusion_id") and not (config.get("observations") or config.get("reference_injection") or config.get("rebuild"))
     cache = None
@@ -2187,13 +2494,13 @@ def analyze(config,base,report):
             if (not isinstance(stored, dict) or stored.get("fingerprint") != fingerprint
                     or stored.get("compiler_version") != 2 or stored.get("document_sha256") != identity["sha256"]):
                 continue
-            recipe, profile, injection, warnings = compile_response(stored)
+            recipe, profile, injection, warnings, fallbacks = compile_response(stored)
             if (stored.get("recipe") != recipe.model_dump() or stored.get("injection") != injection
                     or stored.get("compiled_sha256") != _compiled_digest(recipe, injection)):
                 continue
             result = dict(stored, platform_record=product["record"], document_source=identity["source"],
                           profile=profile, recipe=recipe.model_dump(), injection=injection,
-                          validation_warnings=warnings)
+                           validation_warnings=warnings, fallbacks=fallbacks)
             if project:
                 result["guidance_id"] = agent_context.get("guidance_id", 0)
             if candidate_path != path:
@@ -2340,20 +2647,22 @@ def analyze(config,base,report):
         check_cancelled()
         trace("response", "模型返回配方", json.dumps(raw, ensure_ascii=False))
         try:
-            recipe, profile, injection, warnings = compile_response(raw)
+            recipe, profile, injection, warnings, fallbacks = compile_response(raw)
             compiled_sha256 = _compiled_digest(recipe, injection)
             changes = _compile_changes(raw, recipe, injection)
             if changes:
                 trace("validation", "执行字段规范化", json.dumps(changes, ensure_ascii=False))
         except ValueError as exc:
+            issues = exc.issues if isinstance(exc, PlanValidationError) else [str(exc)[:600]]
             detail = str(exc)[:600]
-            trace("validation", "配方校验未通过", detail)
+            trace("validation", "配方校验未通过", "\n".join(issues))
             failures.append(detail)
             retry_counts["format"] += 1
             attempt += 1
-            repair = ("修正以下问题及其影响到的后续动作和断言，保留有效步骤，返回完整 JSON：" + detail)
+            repair = ("请在同一份 JSON 中修正以下全部问题及相关后续动作，保留有效步骤与冻结内容。\n"
+                      + "\n".join(f"{i}. {issue}" for i, issue in enumerate(issues, 1)))
             targeted_lookup = bool(source and strict_source and (
-                "实际存在" in detail or "当前提交" in detail or "读取依据" in detail or "本次提交" in detail))
+                any(term in issue for issue in issues for term in ("实际存在", "当前提交", "读取依据", "本次提交"))))
             repeats = failures.count(detail)
             if repeats > 1:
                 repair += (
@@ -2369,7 +2678,8 @@ def analyze(config,base,report):
                                     targeted_lookup=targeted_lookup, messages=messages))
             if exhausted:
                 raise ValueError(f"模型方案校验需要人工处理：{detail}") from None
-            report(f"执行格式补正（{retry_counts['format']}/{retry_limit}） · {detail}")
+            count = f"{len(issues)} 项 · " if len(issues) > 1 else ""
+            report(f"执行格式补正（{retry_counts['format']}/{retry_limit}） · {count}{detail}")
             continue
         if warnings:
             report(f"已记录 {len(warnings)} 项静态提示，继续设备执行验收")
@@ -2384,7 +2694,7 @@ def analyze(config,base,report):
                       cross_app_advice=experience, index_coverage=proof.get("index_coverage"),
                       profile=profile, recipe=recipe.model_dump(),
                       injection=injection, source_files=list(proof["screens"]), repair_attempts=failures,
-                      retry_counts=retry_counts, validation_warnings=warnings)
+                      retry_counts=retry_counts, validation_warnings=warnings, fallbacks=fallbacks)
         if project:
             result["guidance_id"] = agent_context.get("guidance_id", 0)
         conversation = {"scope": scope, "commit": config["commit"], "model": model, "route": channel.get("route_fingerprint"),
