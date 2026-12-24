@@ -60,7 +60,10 @@ class Action(BaseModel):
     @model_validator(mode="after")
     def validate_label(self):
         if self.kind not in {"back", "hide_keyboard"} and not self.label.strip():
-            raise ValueError("点击步骤需要可见控件文字")
+            locator = self.stable_ref or self.source_ref
+            if self.kind not in {"tap", "tap_if_present"} or not locator:
+                raise ValueError("点击步骤需要可见控件文字")
+            self.label = locator if len(locator) <= 180 else locator.rsplit("/", 1)[-1][:180]
         if self.kind == "fill" and not self.value:
             raise ValueError("填写步骤需要演示文字")
         if self.kind == "swipe" and self.label not in {"up", "down", "left", "right", "lower-left", "lower-right"}:

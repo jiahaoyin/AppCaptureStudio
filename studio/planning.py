@@ -272,6 +272,26 @@ def _indexed_main_tabs(source, code, pairs, containers, flutter_version):
     return tabs, controls
 
 
+def _named_tab_calls(source, code, pairs, helper, fields):
+    calls = []
+    field_names = "|".join(map(re.escape, fields))
+    for call in re.finditer(rf"\b{re.escape(helper)}\s*\(\s*(?=(?:{field_names})\s*:)", code):
+        opening = code.index("(", call.start(), call.end())
+        values = {}
+        for begin, end in _direct_args(code, pairs, opening):
+            item = re.match(rf"\s*({_IDENTIFIER})\s*:", code[begin:end])
+            if item:
+                values[item[1]] = source[begin + item.end():end].strip()
+        index, icon, label = (values.get(field, "") for field in fields)
+        literal = re.fullmatch(r"""(['"])([^'"\x24\\\r\n]{1,80})\1""", label)
+        if (len(values) != 3 or not re.fullmatch(r"\d+", index)
+                or not re.fullmatch(rf"{_IDENTIFIER}(?:\.{_IDENTIFIER})+", icon)
+                or not literal or not literal[2].strip() or SENSITIVE.search(literal[2])):
+            return []
+        calls.append((int(index), icon, literal[2].strip()))
+    return calls
+
+
 def _custom_indexed_tabs(source, code, pairs):
     """Index Row/helper navigation driven by the same IndexedStack state.
 
@@ -314,24 +334,41 @@ def _custom_indexed_tabs(source, code, pairs):
         ]
         if not (2 <= len(destinations) <= 8 and all(destinations)):
             continue
-        stacks.append((index_expr.rsplit(".", 1)[-1], [item[1] for item in destinations]))
+        placeholders = {index for index, (begin, end) in enumerate(entries)
+                        if re.fullmatch(r"\s*(?:const\s+)?SizedBox(?:\.shrink)?\s*\(\s*\)\s*", code[begin:end])}
+        stacks.append((index_expr.rsplit(".", 1)[-1], [item[1] for item in destinations], placeholders))
     if not stacks:
         return [], []
 
     helpers = []
     for match in re.finditer(
-        rf"\bWidget\s+({_IDENTIFIER})\s*\(\s*int\s+({_IDENTIFIER})\s*,",
+        rf"\bWidget\s+({_IDENTIFIER})\s*\(\s*(?:int\s+({_IDENTIFIER})\s*,|\{{)",
         code,
     ):
-        body_start = code.find("{", match.end())
+        named = match[2] is None
+        named_fields = None
+        signature_start = match.end()
+        if named:
+            params_end = pairs.get(match.end() - 1)
+            if params_end is None:
+                continue
+            params = code[match.end():params_end].strip().rstrip(",")
+            fields = [re.fullmatch(rf"\s*required\s+(int|IconData|String)\s+({_IDENTIFIER})\s*", part)
+                      for part in params.split(",")]
+            if len(fields) != 3 or not all(fields) or {field[1] for field in fields} != {"int", "IconData", "String"}:
+                continue
+            by_type = {field[1]: field[2] for field in fields}
+            named_fields = tuple(by_type[kind] for kind in ("int", "IconData", "String"))
+            signature_start = params_end + 1
+        body_start = code.find("{", signature_start)
         end = pairs.get(body_start) if body_start >= 0 else None
         if end is None:
             continue
         body = code[match.start():end]
         signature = re.match(rf"\s*IconData\s+{_IDENTIFIER}\s*,\s*String\s+({_IDENTIFIER})\s*\)",
                              code[match.end():body_start])
-        for state_name, destinations in stacks:
-            parameter = match[2]
+        for state_name, destinations, placeholders in stacks:
+            parameter = named_fields[0] if named else match[2]
             if not re.search(
                 rf"\b{re.escape(state_name)}\s*=\s*{re.escape(parameter)}\b", body
             ):
@@ -341,32 +378,45 @@ def _custom_indexed_tabs(source, code, pairs):
                 continue
             detector = detectors[0]
             detector_end = pairs.get(match.start() + detector.end() - 1, match.start() + detector.end())
-            renders_label = bool(len(detectors) == 1 and signature and re.search(
-                rf"\bText\s*\(\s*{re.escape(signature[1])}\b",
+            label_field = named_fields[2] if named else (signature[1] if signature else None)
+            renders_label = bool(len(detectors) == 1 and label_field and re.search(
+                rf"\bText\s*\(\s*{re.escape(label_field)}\b",
                 code[match.start() + detector.end():detector_end],
             ))
-            helpers.append((match[1], destinations, match.start() + detector.start(), renders_label))
+            if named and not re.search(
+                rf"\bonTap\s*:\s*\(\s*\)\s*=>\s*setState\(\s*\(\s*\)\s*=>"
+                rf"\s*{re.escape(state_name)}\s*=\s*{re.escape(parameter)}\s*\)",
+                code[match.start() + detector.end():detector_end],
+            ):
+                continue
+            if not named or renders_label:
+                helpers.append((match[1], destinations, match.start() + detector.start(), renders_label,
+                                named_fields, placeholders))
             break
     if not helpers:
         return [], []
 
-    for helper, destinations, detector_offset, renders_label in helpers:
-        calls = []
-        for call in re.finditer(
-            rf"\b{re.escape(helper)}\s*\(\s*(\d+)\s*,\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)",
-            code,
-        ):
-            index = int(call[1])
-            if index >= len(destinations):
-                continue
-            label = None
-            if renders_label:
-                literal = re.match(r"""\s*,\s*(['"])([^'"\x24\\\r\n]{1,80})\1\s*\)""",
-                                   source[call.end():call.end() + 100])
-                if literal and not SENSITIVE.search(literal[2]):
-                    label = literal[2].strip()
-            calls.append((index, call[2], label))
-        if len(calls) != len(destinations) or {item[0] for item in calls} != set(range(len(destinations))):
+    for helper, destinations, detector_offset, renders_label, named_fields, placeholders in helpers:
+        expected = set(range(len(destinations)))
+        if named_fields:
+            calls = _named_tab_calls(source, code, pairs, helper, named_fields)
+            expected -= placeholders
+        else:
+            calls = []
+            for call in re.finditer(
+                rf"\b{re.escape(helper)}\s*\(\s*(\d+)\s*,\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)", code,
+            ):
+                index = int(call[1])
+                if index >= len(destinations):
+                    continue
+                label = None
+                if renders_label:
+                    literal = re.match(r"""\s*,\s*(['"])([^'"\x24\\\r\n]{1,80})\1\s*\)""",
+                                       source[call.end():call.end() + 100])
+                    if literal and not SENSITIVE.search(literal[2]):
+                        label = literal[2].strip()
+                calls.append((index, call[2], label))
+        if len(expected) < 2 or len(calls) != len(expected) or {item[0] for item in calls} != expected:
             continue
         line = code.count("\n", 0, detector_offset) + 1
         column = detector_offset - code.rfind("\n", 0, detector_offset)
@@ -387,6 +437,8 @@ def _custom_indexed_tabs(source, code, pairs):
                 tab["label"] = label
                 tab["indexed_navigation"] = True
                 tab["shared_builder"] = True
+                if named_fields:
+                    tab["named_builder"] = True
             tabs.append(tab)
             controls.append({
                 "widget": "GestureDetector",
@@ -539,6 +591,10 @@ def navigation_evidence(source, labels, *, flutter_version=DEFAULT_FLUTTER_VERSI
                     control["source_icon"] = f"icon:{icon}"
                     if icon in _PROBE_ICONS:
                         control["icon"] = control["source_icon"]
+                if widget == "GestureDetector" and not re.search(r"\b(?:onTap|onTapUp|onPressed|onChanged)\s*:", child_code):
+                    glyphs = re.findall(r"\bFaIcon\s*\(\s*FontAwesomeIcons\.(\w+)\b", child_code)
+                    if glyphs == ["plus"] and not re.search(r"\bIcon\s*\(", child_code):
+                        control["source_icon"] = "icon:fa_plus"
             if field in {"label", "title", "tooltip", "text", "child", "icon"}:
                 text = re.match(r"\s*(?:(?:const\s+)?Text\s*\(\s*)?(['\"])([^'\"\n]{1,120})\1", source[start:end])
                 if text and text[2] in allowed_labels:
@@ -1091,18 +1147,32 @@ def normalize_keyboard_transitions(recipe, *, verified_prefix=(), warnings=None)
     return changed
 
 
-def normalize_duplicate_demo_markers(recipe, *, verified_prefix=(), warnings=None):
+def normalize_duplicate_demo_markers(recipe, *, navigation=None, verified_prefix=(), warnings=None):
     """Keep dynamic sample text out of hard page readiness when duplicated."""
     if verified_prefix:
         return False
     removed = set()
-    for target in recipe.targets:
+    tab_labels = navigation_tab_labels(navigation or {})
+    for index, target in enumerate(recipe.targets):
         duplicates = set(target.demo_ready) & set(target.ready_labels)
         if not duplicates or len(target.ready_labels) <= len(duplicates):
             continue
         target.ready = [marker for marker in target.ready_labels if marker not in duplicates]
         target.demo_ready = [marker for marker in target.demo_ready if marker not in duplicates]
         removed.update(duplicates)
+        if index + 1 == len(recipe.targets):
+            continue
+        following = recipe.targets[index + 1]
+        if not following.steps:
+            continue
+        action = following.steps[0]
+        source = {marker for marker in target.ready_labels if marker.startswith("widget:")}
+        destination = {marker[7:] for marker in action.expect or () if marker.startswith("widget:")}
+        if (action.kind == "tap" and action.before and len(source) == len(destination) == 1
+                and source <= set(action.before) and source.isdisjoint({"widget:" + page for page in destination})
+                and tab_labels.get(next(iter(destination)), "").casefold() == action.label.casefold()
+                and not any((action.stable_ref, action.source_ref, action.anchor, action.within, action.match_index))):
+            action.before = [marker for marker in action.before if marker not in duplicates]
     if removed and recipe.entry_ready:
         recipe.entry_ready = [marker for marker in recipe.entry_ready if marker not in removed]
     if removed and warnings is not None:
@@ -1346,7 +1416,8 @@ def validate_plan(raw, proof, storage, *, verified_prefix=(), warnings=None, str
         raise PlanValidationError([*field_issues, *recipe_errors(exc), *independent]) from None
     if field_issues:
         raise PlanValidationError([*field_issues, *_raw_action_issues(recipe_data)])
-    normalize_duplicate_demo_markers(recipe, verified_prefix=verified_prefix, warnings=warnings)
+    normalize_duplicate_demo_markers(recipe, navigation=proof.get("navigation_evidence", {}),
+                                     verified_prefix=verified_prefix, warnings=warnings)
     normalize_keyboard_transitions(recipe, verified_prefix=verified_prefix, warnings=warnings)
     if strict_source:
         validate_capture_targets(recipe)
@@ -1376,6 +1447,8 @@ def validate_plan(raw, proof, storage, *, verified_prefix=(), warnings=None, str
     if strict_source:
         normalize_indexed_tab_actions(recipe, proof, verified_prefix=verified_prefix, warnings=warnings)
     bind_source_routes(recipe, nav)
+    if strict_source and not verified_prefix:
+        _drop_redundant_startup_taps(recipe, warnings)
     source_controls = {f"source:{file}:{c['line']}:{c['column']}": c for file, page in nav.items()
                        for c in page.get("controls", ()) if c.get("column")}
     widget_names = {name for file in nav.values() for name in file.get("widgets", ())}
@@ -1595,6 +1668,27 @@ def normalize_indexed_tab_actions(recipe, proof, *, verified_prefix, warnings):
             action.label = tab["label"]
 
 
+def _drop_redundant_startup_taps(recipe, warnings):
+    from .capture import Device
+
+    if not recipe.startup_steps or not recipe.entry_ready:
+        return
+    gate = recipe.startup_steps[-1]
+    if (gate.kind != "tap" or not gate.source_ref or not Device.terms_screen(gate.before or ())
+            or gate.label not in recipe.entry_excludes or not set(gate.expect or ()) & set(recipe.entry_ready)):
+        return
+    optional = Action(kind="tap_if_present", label=gate.label)
+
+    def drop(group):
+        while group and group[0] == optional:
+            group.pop(0)
+            validation_note(warnings, "startup_duplicate", f"「{gate.label}」已在首启验收中处理，省略重复检查")
+
+    drop(recipe.setup)
+    if not recipe.setup and not recipe.setup_ready:
+        drop(recipe.targets[0].steps)
+
+
 def navigation_tab_labels(navigation):
     """Return only unambiguous labels explicitly bound to a Tab's page."""
     candidates = {}
@@ -1723,6 +1817,8 @@ def _bind_source_indexed_tab(action, navigation):
             if tab.get("shared_builder") and (action.within or action.label.casefold() not in (
                     tab["label"].casefold(), f"icon:{tab.get('icon', '')}".casefold())):
                 continue
+            if tab.get("named_builder") and not action.label.casefold().startswith("icon:"):
+                continue
             candidates.append((path, tab))
     if len(candidates) != 1:
         return False
@@ -1754,6 +1850,22 @@ def bind_source_routes(recipe, navigation):
             if (step.kind not in {"tap", "fill"} or step.label.startswith("source:")
                     or any((step.source_ref, step.stable_ref, step.within, step.anchor, step.match_index))):
                 continue
+            if step.kind == "tap" and step.label in {"+", "icon:add", "icon:plus", "icon:fa_plus"}:
+                destinations = {marker[7:] for marker in step.expect or () if marker.startswith("widget:")}
+                matches = [
+                    (path, ctrl)
+                    for path, data in navigation.items() for ctrl in data.get("controls", ())
+                    if len(destinations) == 1 and set(ctrl.get("opens", ())) == destinations
+                    and (ctrl.get("onTap") or ctrl.get("onPressed"))
+                    and (ctrl.get("source_icon") in {"icon:fa_plus", "icon:add"} or ctrl.get("label") == "+")
+                ]
+                if len(matches) == 1:
+                    (path, control), = matches
+                    if (control.get("source_icon") == "icon:fa_plus" and control.get("onTap")
+                            and control.get("column") and not control.get("conditions")):
+                        step.source_ref = f"source:{path}:{control['line']}:{control['column']}"
+                        step.label = "+"
+                        continue
             candidates = []
             for path in files:
                 for ctrl in navigation.get(path, {}).get("controls", ()):
@@ -2119,8 +2231,8 @@ def compose_device_repair(raw, previous, previous_injection, previous_profile, o
         if observation.get("verified_prefix") and isinstance(raw.get("recipe"), dict):
             protected = fields if observation.get("failure_kind") != "demo_not_ready" else fields[:4]
             restored = {key: previous[key] for key in protected if key in previous}
-            return {**raw, "recipe": {**restored, **raw["recipe"]}}
-        return raw
+            raw = {**raw, "recipe": {**restored, **raw["recipe"]}}
+        return _scope_startup_repair(raw, previous, previous_injection, observation)
     patch = raw["recipe_patch"]
     if "recipe" in raw or not isinstance(patch, dict):
         raise ValueError("设备回修应单独提供 recipe_patch 对象，或返回完整 recipe")
@@ -2133,7 +2245,7 @@ def compose_device_repair(raw, previous, previous_injection, previous_profile, o
     combined.update({key: value for key, value in patch.items() if key != "targets"})
     by_id = {target["id"]: target for target in combined["targets"]}
     seen = set()
-    allowed = {"id", "steps", "ready", "ready_excludes", "demo_ready", "skip_steps_if_ready"}
+    allowed = {"id", "steps", "selector_patch", "ready", "ready_excludes", "demo_ready", "skip_steps_if_ready"}
     for update in targets:
         if not isinstance(update, dict) or set(update) - allowed:
             raise ValueError("目标修订仅支持 id、steps 和页面就绪条件")
@@ -2141,10 +2253,54 @@ def compose_device_repair(raw, previous, previous_injection, previous_profile, o
         if not isinstance(target_id, str) or target_id not in by_id or target_id in seen:
             raise ValueError("目标修订必须引用唯一的原配方 ID")
         seen.add(target_id)
+        if "selector_patch" in update:
+            selector = update["selector_patch"]
+            failure = observation.get("action") or {}
+            steps = by_id[target_id]["steps"]
+            index = selector.get("index") if isinstance(selector, dict) else None
+            selector_fields = {"label", "source_ref", "stable_ref", "within", "anchor", "match_index"}
+            if (set(update) != {"id", "selector_patch"} or target_id != observation.get("target")
+                    or failure.get("failure") not in {"selector_missing", "selector_ambiguous"}
+                    or type(index) is not int or index != failure.get("index") or not 1 <= index <= len(steps)
+                    or steps[index - 1].get("kind") not in {"tap", "tap_if_present"}
+                    or len(selector) < 2 or set(selector) - (selector_fields | {"index"})):
+                raise ValueError("selector_patch 必须只引用实际未定位的点击步骤，并只填写需要修改的选择器")
+            steps[index - 1].update({key: value for key, value in selector.items() if key != "index"})
+            continue
         by_id[target_id].update(update)
-    return {**raw, "recipe": combined,
-            "profile": raw.get("profile", previous_profile),
-            "injection": raw.get("injection", previous_injection)}
+    return _scope_startup_repair({**raw, "recipe": combined,
+                                 "profile": raw.get("profile", previous_profile),
+                                 "injection": raw.get("injection", previous_injection)},
+                                previous, previous_injection, observation)
+
+
+def _scope_startup_repair(raw, previous, previous_injection, observation):
+    """Keep the route after the same business entry when fixing its startup gate."""
+    recipe = raw.get("recipe")
+    injection = raw.get("injection")
+    if (observation.get("target") != "setup" or not observation.get("startup_blocker")
+            or observation.get("action") or observation.get("verified_prefix") or not previous.get("startup_steps")
+            or not isinstance(recipe, dict) or not isinstance(injection, dict)
+            or any(injection.get(key, []) != previous_injection.get(key, []) for key in ("resources", "preferences"))):
+        return raw
+
+    def entry_widgets(plan):
+        markers = plan.get("entry_ready")
+        if not isinstance(markers, list):
+            return set()
+        return {marker for marker in markers if isinstance(marker, str) and marker.startswith("widget:")}
+
+    def target_ids(plan):
+        targets = plan.get("targets")
+        return [item.get("id") if isinstance(item, dict) else None for item in targets] if isinstance(targets, list) else []
+
+    entry = entry_widgets(previous)
+    if len(entry) != 1 or entry != entry_widgets(recipe) or target_ids(recipe) != target_ids(previous):
+        return raw
+    retained = {key: deepcopy(previous[key]) for key in ("setup", "setup_ready", "targets") if key in previous}
+    if not recipe.get("startup_steps") and not recipe.get("startup_patch"):
+        retained["startup_steps"] = deepcopy(previous["startup_steps"])
+    return {**raw, "recipe": {**recipe, **retained}}
 
 
 def _repair_contract(recipe, injection, previous, previous_injection, observation, proof, strict, warnings):
@@ -2172,12 +2328,10 @@ def _repair_contract(recipe, injection, previous, previous_injection, observatio
         review_check(warnings, "verified_prefix", validate_repair_prefix,
                      recipe, injection, previous, previous_injection, prefix)
     bound = recipe.model_copy(deep=True)
-    old_bound = old.model_copy(deep=True)
-    for plan in (bound, old_bound):
-        bind_source_routes(plan, proof.get("navigation_evidence", {}))
-    arguments = (bound, injection, old_bound.model_dump(), previous_injection, observation)
+    bind_source_routes(bound, proof.get("navigation_evidence", {}))
+    arguments = (bound, injection, old.model_dump(), previous_injection, observation)
     if strict:
-        if (bound.model_dump(exclude={"summary"}) == old_bound.model_dump(exclude={"summary"})
+        if (bound.model_dump(exclude={"summary"}) == old.model_dump(exclude={"summary"})
                 and all(injection.get(key, []) == previous_injection.get(key, [])
                         for key in ("preferences", "resources"))):
             raise ValueError("回修没有改变实际执行路线或数据，不得仅修改摘要、说明或重复原配方")
@@ -2289,6 +2443,9 @@ def analyze(config,base,report):
             "仅当 demo_not_ready 才能调整 setup、setup_ready 和演示注入，平台会重验受影响的检查点。"
             "以当前实际执行配方为准，从失败段追踪前后依赖。从上一个已确认页面重新推导受影响的后续路线，"
             "同步更新进入动作、离开路径、首个 before、中间 expect 和最终 ready。"
+            "优先返回 recipe_patch。若只修定位，可用 targets:[{id,selector_patch:{index,source_ref,label}}]，"
+            "index 是设备报告的步骤编号，只填写要改的选择器字段，before 和 expect 原样保留。"
+            "首启修订若仍到同一个业务页面，只调整入口和首启步骤，不在业务准备或目标中重复点同意。"
             "有 presentation_issue 时，请在原业务目标内改变实际操作或拍摄内容。只改标题或就绪标记不能解决画面重复或弹窗。"
             "系统选图器未打开时先修复应用内导入动作。说明文字旁的无标签图标不可用说明文字代替点击。"
             "业务流程必经步骤要使用可核对的动作，避免把多个可选点击当作分支判断。"

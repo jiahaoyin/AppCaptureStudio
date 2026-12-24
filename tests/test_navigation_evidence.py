@@ -199,6 +199,59 @@ class NavigationEvidenceTests(unittest.TestCase):
         self.assertEqual([target.id for target in recipe.targets], ["feed", "studio", "compose-empty", "profile"])
         self.assertEqual(warnings[0]["dropped_targets"], ["compose-filled"])
 
+    def test_named_tabs_with_placeholder_and_standalone_font_awesome_publish(self):
+        source = """
+        class Shell extends State<Shell> {
+          int selected = 0;
+          final pages = [FeedPage(), DarkPage(), const SizedBox(), ProfilePage()];
+          Widget build(BuildContext context) => Scaffold(
+            body: IndexedStack(index: selected, children: pages),
+            bottomNavigationBar: Row(children: [
+              buildTab(index: 0, icon: FontAwesomeIcons.images, label: 'Feed'),
+              buildTab(index: 1, icon: FontAwesomeIcons.moon, label: 'Darkroom'),
+              publish(),
+              buildTab(label: 'Me', index: 3, icon: FontAwesomeIcons.user),
+            ]),
+          );
+          Widget buildTab({required int index, required IconData icon, required String label}) {
+            return GestureDetector(onTap: () => setState(() => selected = index),
+              child: Column(children: [FaIcon(icon), Text(label)]));
+          }
+          Widget publish() {
+            return GestureDetector(
+              onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => ComposePage())),
+              child: Column(children: [const FaIcon(FontAwesomeIcons.plus)]));
+          }
+        }
+        """
+        nav = {"lib/shell.dart": navigation_evidence(source, [])}
+        self.assertEqual(navigation_tab_labels(nav), {"FeedPage": "Feed", "DarkPage": "Darkroom", "ProfilePage": "Me"})
+        recipe = Recipe(targets=[
+            {"id": "feed", "title": "Feed", "ready": ["widget:FeedPage", "Sample work"], "demo_ready": ["Sample work"]},
+            {"id": "dark", "title": "Dark", "ready": ["widget:DarkPage"], "steps": [
+                {"kind": "tap", "label": "Darkroom", "before": ["widget:FeedPage", "Sample work"],
+                 "expect": ["widget:DarkPage"]}]},
+            {"id": "compose", "title": "Compose", "ready": ["widget:ComposePage"], "steps": [
+                {"kind": "tap", "label": "icon:add", "expect": ["widget:ComposePage"]}]},
+            {"id": "me", "title": "Me", "ready": ["widget:ProfilePage"], "steps": [
+                {"kind": "tap", "label": "icon:add", "expect": ["widget:ProfilePage"]}]},
+        ])
+        normalize_duplicate_demo_markers(recipe, navigation=nav)
+        self.assertEqual(recipe.targets[1].steps[0].before, ["widget:FeedPage"])
+        ambiguous = recipe.model_copy(deep=True)
+        bind_source_routes(ambiguous, dict(nav, **{"lib/other.dart": nav["lib/shell.dart"]}))
+        self.assertIsNone(ambiguous.targets[2].steps[0].source_ref)
+        material = {"widget": "IconButton", "onPressed": "open", "source_icon": "icon:add",
+                    "opens": ["ComposePage"], "line": 10, "column": 2}
+        competing = recipe.model_copy(deep=True)
+        bind_source_routes(competing, dict(nav, **{"lib/other.dart": {"controls": [material]}}))
+        self.assertIsNone(competing.targets[2].steps[0].source_ref)
+        bind_source_routes(recipe, nav)
+        self.assertIsNone(recipe.targets[1].steps[0].source_ref)
+        self.assertEqual(recipe.targets[2].steps[0].label, "+")
+        self.assertEqual(recipe.targets[2].steps[0].source_ref, "source:lib/shell.dart:19:20")
+        self.assertIsNone(recipe.targets[3].steps[0].source_ref)
+
     def test_fill_followed_by_tap_gets_keyboard_guard(self):
         recipe = Recipe(targets=[
             {"id": "home", "title": "Home", "ready": ["Home"], "steps": [

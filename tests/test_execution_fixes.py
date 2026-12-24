@@ -341,6 +341,65 @@ class ExecutionBoundary(unittest.TestCase):
         self.assertEqual(analyze.call_args.args[0]["reference_recipe"], plan)
         materialize.assert_not_called()
 
+    def test_locator_only_repair_resumes_on_the_verified_live_install(self):
+        old = self.recipe.model_copy(deep=True)
+        old.targets[1].steps = [
+            Action(kind="tap", label="Details", before=["widget:Feed"], expect=["widget:Detail"]),
+            Action(kind="tap", label="icon:add", before=["widget:Detail"], expect=["widget:Compose"]),
+        ]
+        new = old.model_copy(deep=True)
+        new.targets[1].steps[1].label = "+"
+        new.targets[1].steps[1].source_ref = "source:lib/shell.dart:30:5"
+        injection = {}
+        config = dict(self.config, execution_contract={"injection_sha256": flow._digest(injection)})
+        apk = self.base / "bundle/capture.apk"
+        environment = {"target": "avd:Demo", "clean_install": True}
+        process = ["0", "boot", "123", "/data/app/installation/base.apk"]
+        feedback = dict(applied_fingerprint="repaired", execution_recipe=old.model_dump(),
+                        execution_injection=injection, round=1, completed_rounds=0,
+                        observation={"target": "view-1", "action": {"kind": "tap", "index": 2,
+                                                                    "failure": "selector_missing"}},
+                        resume_identity={"serial": "emulator-5556", "environment": environment,
+                                         "apk_sha256": self.meta["sha256"], "process": process})
+        save(self.base / "device-feedback.json", feedback)
+        device = Mock(cmd=["adb", "-s", "emulator-5556"], apk_sha=self.meta["sha256"])
+        device.capture_process_identity.return_value = process
+        device.installed_apk_matches.return_value = True
+        current = {"view-0": read(self.base / "candidates.json")[0]}
+        analysis = {"fingerprint": "repaired"}
+
+        def resume(candidate=new, ctx=environment):
+            return flow._resume_capture_repair(self.base, config, candidate, device, apk, analysis, ctx, current)
+
+        self.assertEqual(resume(), (1, 1))
+        device.wait_page.assert_called_once_with(["widget:Detail"], for_capture=True, timeout=3)
+        self.assertIsNone(resume(ctx=dict(environment, software_rendering=True)))
+        self.assertIsNone(resume(new.model_copy(update={"setup": [Action(kind="hide_keyboard")]})))
+        device.capture_process_identity.return_value = process[:-1] + ["new install"]
+        self.assertIsNone(resume())
+        device.capture_process_identity.return_value = process
+        device.installed_apk_matches.return_value = False
+        self.assertIsNone(resume())
+        device.installed_apk_matches.return_value = True
+        device.wait_page.side_effect = capture.PageWaitError(["widget:Detail"])
+        self.assertIsNone(resume())
+        device.wait_page.side_effect = None
+        device.photograph.side_effect = lambda target, *_, **__: {
+            "target": target.id, "file": f"{target.id}.png", "width": 320, "height": 640,
+        }
+        job = dict(flow.get("job"), operation="auto", serial="avd:Demo")
+        keys = flow._capture_keys(new, self.meta["sha256"], {}, [], "emulator-5556")
+        with patch.object(flow, "_capture_step") as step:
+            flow._capture_targets(job, config, self.base, new, device, apk, [], analysis,
+                                  current, keys, "emulator-5556", Mock(), resume=resume())
+        device.launch.assert_not_called()
+        step.assert_called_once()
+        self.assertEqual((step.call_args.args[1].label, step.call_args.args[2]), ("+", 2))
+        self.assertEqual([call.args[0].id for call in device.photograph.call_args_list], ["view-1", "view-2", "view-3"])
+        self.assertEqual(current["view-0"]["file"], self.names[0])
+        self.assertEqual(read(self.base / "device-feedback.json")["completed_rounds"], 1)
+        self.assertIsNone(resume())
+
     def test_retry_budgets_do_not_reset_when_failure_categories_alternate(self):
         for cycle in range(3):
             for stage, message in (("analysis", "HTTP 429"), ("device", "error: closed")):
@@ -355,6 +414,51 @@ class ExecutionBoundary(unittest.TestCase):
         flow.mark("job", "running", "manual", "analysis")
         flow._record_failure(flow.get("job"), ValueError("HTTP 429"))
         self.assertEqual(flow.recovery_status("job")["attempt"], 1)
+
+    def test_local_repair_patch_keeps_assertions_and_startup_only_repair_keeps_targets(self):
+        from studio.planning import compose_device_repair
+
+        recipe = self.recipe.model_copy(deep=True)
+        recipe.entry_ready = ["widget:Home", "Old title"]
+        recipe.startup_steps = [Action(kind="tap", label="Agree", before=["Terms"], expect=recipe.entry_ready)]
+        recipe.targets[2].steps = [Action(kind="tap", label="icon:add", before=["widget:Home"], expect=["widget:Compose"])]
+        previous = recipe.model_dump()
+        reference = "source:lib/navigation.dart:50:2"
+        raw = {"recipe_patch": {"targets": [{"id": "view-2", "selector_patch": {
+            "index": 1, "source_ref": reference, "label": "",
+        }}]}}
+        observation = {"target": "view-2", "action": {"index": 1, "failure": "selector_missing"}}
+        result = Recipe.model_validate(compose_device_repair(raw, previous, {}, {}, observation)["recipe"])
+        step = result.targets[2].steps[0]
+        self.assertEqual((step.label, step.source_ref, step.before, step.expect),
+                         (reference, reference, ["widget:Home"], ["widget:Compose"]))
+        self.assertEqual(result.targets[:2], recipe.targets[:2])
+        with self.assertRaisesRegex(ValueError, "selector_patch"):
+            compose_device_repair(raw, previous, {}, {}, dict(observation, target="view-0"))
+
+        noisy = recipe.model_copy(deep=True)
+        noisy.entry_ready = ["widget:Home"]
+        noisy.startup_steps[0].before = ["Terms & Privacy", "Agree"]
+        noisy.setup = [Action(kind="tap_if_present", label="Agree")]
+        noisy.targets[2].steps[0].before = None
+        noisy.targets[0].steps = [Action(kind="tap_if_present", label="Agree")]
+        result = Recipe.model_validate(compose_device_repair(
+            {"recipe": noisy.model_dump(), "injection": {}}, previous, {}, {},
+            {"target": "setup", "startup_blocker": "consent"})["recipe"])
+        self.assertEqual(result.entry_ready, ["widget:Home"])
+        self.assertEqual(result.startup_steps[0].before, ["Terms & Privacy", "Agree"])
+        self.assertEqual(result.targets, recipe.targets)
+        self.assertEqual(result.setup, recipe.setup)
+
+    def test_demo_only_repair_can_still_change_setup_with_verified_prefix(self):
+        from studio.planning import _repair_contract
+
+        previous = self.recipe.model_dump()
+        repair = self.recipe.model_copy(deep=True)
+        repair.setup = [Action(kind="tap", label="Load sample")]
+        _repair_contract(repair, {}, previous, {},
+                         {"target": "view-1", "failure_kind": "demo_not_ready", "verified_prefix": ["view-0"]},
+                         {"navigation_evidence": {}}, True, [])
 
     def test_missing_static_evidence_preserves_structural_runtime_markers_not_private_labels(self):
         failure = capture.PageWaitError(["Open"], screen_labels=[

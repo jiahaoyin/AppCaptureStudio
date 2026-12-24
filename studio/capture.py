@@ -54,6 +54,26 @@ def capture_blockers(labels, required, excludes):
     return tuple(dict.fromkeys(rejected))
 
 
+def startup_tap_evidence(action):
+    """A declared consent tap can also be proved by its control and exact screen labels."""
+    labels = tuple(label for label in action.before or () if not label.startswith("widget:"))
+    if (action.kind == "tap" and action.source_ref and not action.stable_ref
+            and not action.match_index and not action.within and not action.anchor
+            and len(labels) < len(action.before or ()) and Device.terms_screen(labels)
+            and label_text(action.label) in {label_text(label) for label in labels}):
+        return (*labels, action.source_ref)
+    return ()
+
+
+def startup_control_visible(rows, evidence):
+    if not evidence:
+        return False
+    *labels, reference = evidence
+    visible = {label_text(row["label"]) for row in rows}
+    points = {(row.get("x"), row.get("y")) for row in rows if label_text(row["label"]) == label_text(reference)}
+    return {label_text(label) for label in labels} <= visible and len(points) == 1 and (None, None) not in points
+
+
 def devices():
     lines = run([tool("adb"), "devices", "-l"]).decode().splitlines()
     result = []
@@ -394,6 +414,16 @@ class Device:
             return False
         return bool(digest and digest[0] == (self.apk_sha or sha(apk)))
 
+    def capture_process_identity(self):
+        """Identify the same live Owner process and installation across a local repair."""
+        command = f"am get-current-user; cat /proc/sys/kernel/random/boot_id; pidof {shlex.quote(self.package)}"
+        lines = self.adb("shell", command, timeout=8).decode().splitlines()
+        if (len(lines) != 3 or lines[0] != "0" or not re.fullmatch(r"[0-9a-f-]{36}", lines[1])
+                or not re.fullmatch(r"[1-9]\d*", lines[2])):
+            return None
+        installed = self.installed_base()
+        return [*lines, installed] if installed else None
+
     def flutter_labels(self):
         paths = self.probe_dir or "code_cache cache"
         request = f"""
@@ -581,7 +611,7 @@ class Device:
         return None, len(points)
 
     def wait_page(self, labels, *, excludes=(), for_capture=False, timeout=22, startup=False, handle_startup=True,
-                  capture_tab=None):
+                  capture_tab=None, startup_control=()):
         labels = tuple(labels)
         if not labels:
             return
@@ -636,6 +666,8 @@ class Device:
                 rows = (observations if observations is not None else self.flutter_labels()) if self.probe else []
                 scoped = [row["label"] for row in rows if all(scope in row.get("owners", ()) for scope in scopes)]
                 snapshots = [[*scoped, *("widget:" + s for s in scopes)]] if scoped else []
+                if startup_control and not for_capture and startup_control_visible(rows, startup_control):
+                    snapshots.append(labels)
                 if for_capture and rows:
                     self.check_feedback([row["label"] for row in rows])
                 if rows and not best:
@@ -734,10 +766,12 @@ class Device:
             yield [text for texts, resource, _ in self.native_nodes(timeout=timeout)
                    for text in (*texts, "semantics:" + resource.rsplit("/", 1)[-1] if resource else "") if text]
 
-    def wait_startup_stage(self, stages, timeout=22):
+    def wait_startup_stage(self, stages, timeout=22, *, alternatives=(), excludes=()):
         """Match a declared startup screen or the business entrance."""
         deadline = time.monotonic() + timeout
         visible = ()
+        best = ()
+        blocked = ()
         entry_since = None
         prepared = [
             ({marker[7:] for marker in markers if marker.startswith("widget:")},
@@ -753,38 +787,49 @@ class Device:
             for snapshot in snapshots:
                 if snapshot:
                     visible = tuple(row["label"] for row in snapshot)
+                normalized = [label_text(label) for label in visible]
+                blocked = tuple(label for label in excludes if label_text(label) in normalized)
+                if not blocked and self.startup_blocker(visible):
+                    blocked = ("首启流程尚未结束",)
                 for index, (scopes, patterns) in enumerate(prepared):
                     labels = {label_text(row["label"]) for row in snapshot
                               if scopes.issubset(row.get("owners", ()))}
-                    if labels and all(any(pattern.search(label) for label in labels) for pattern in patterns):
-                        if index < len(stages) - 1:
+                    if index < len(stages) - 1:
+                        if (labels and all(any(pattern.search(label) for label in labels) for pattern in patterns)
+                                or index < len(alternatives) and startup_control_visible(snapshot, alternatives[index])):
                             return index
-                        if not self.startup_blocker(visible):
-                            entry_seen = True
-                            if entry_since is not None and time.monotonic() - entry_since >= 1.0:
-                                return index
+                        continue
+                    matched = [marker for marker, pattern in zip(
+                        (marker for marker in stages[-1] if not marker.startswith("widget:")), patterns)
+                        if any(pattern.search(label) for label in labels)]
+                    if labels:
+                        matched.extend("widget:" + scope for scope in scopes)
+                    if len(matched) > len(best):
+                        best = matched
+                    if len(matched) == len(stages[-1]) and not blocked:
+                        entry_seen = True
+                        if entry_since is not None and time.monotonic() - entry_since >= 1.0:
+                            return index
             entry_since = (entry_since or time.monotonic()) if entry_seen else None
             time.sleep(.35)
-        raise PageWaitError(stages[-1], screenshot=True, screen_labels=visible)
+        raise PageWaitError(stages[-1], best, screenshot=True, blocked_by=blocked, screen_labels=visible,
+                            unsettled=set(best) == set(stages[-1]) and not blocked)
 
     def first_launch_terms(self):
-        for snapshot in self.page_snapshots(time.monotonic() + 8):
-            labels = [" ".join(label.casefold().split()) for label in snapshot if label]
-            if self.continue_terms(labels):
-                return True
-            if ({"terms & privacy", "agree"}.issubset(labels)
-                    or {"user agreement", "agree"}.issubset(labels)
-                    or {"data & ai transparency", "i understand & agree"}.issubset(labels)):
-                return True
-            if any(label.startswith("welcome to ") for label in labels) and "agree and continue" in labels:
-                return True
-            if ("agree" in labels and any(label.startswith("i have read and agree to the terms") and
-                                          "privacy policy" in label for label in labels)):
-                return True
-            if (any("privacy policy" in label and "terms of use" in label and "i have read and agree" in label
-                    for label in labels) and any(label == "agree & continue" for label in labels)):
-                return True
-        return False
+        return any(self.startup_blocker(snapshot) == "consent" for snapshot in self.page_snapshots(time.monotonic() + 8))
+
+    @staticmethod
+    def terms_screen(labels):
+        rows = {label_text(label) for label in labels}
+        return (
+            {"terms & privacy", "agree"} <= rows or {"user agreement", "agree"} <= rows
+            or {"data & ai transparency", "i understand & agree"} <= rows
+            or ("agree and continue" in rows and any(label.startswith("welcome to ") for label in rows))
+            or ("agree" in rows and any(label.startswith("i have read and agree to the terms") and
+                                        "privacy policy" in label for label in rows))
+            or ("agree & continue" in rows and any("privacy policy" in label and "terms of use" in label and
+                                                 "i have read and agree" in label for label in rows))
+        )
 
     @staticmethod
     def continue_terms(labels):
@@ -816,7 +861,7 @@ class Device:
     @staticmethod
     def startup_blocker(labels):
         rows = {label_text(label) for label in labels}
-        if Device.welcome_button(rows) or ({"privacy policy", "agree and continue"}.issubset(rows)
+        if Device.terms_screen(rows) or Device.welcome_button(rows) or ({"privacy policy", "agree and continue"}.issubset(rows)
                                             and "agree to continue" in rows):
             return "consent"
         if ({"terms of service", "privacy policy", "agree and continue"}.issubset(rows)
@@ -831,6 +876,15 @@ class Device:
                 for row in rows):
             return "intro"
         return None
+
+    def runtime_source_ref(self, reference):
+        path, line, column = reference[len("source:"):].rsplit(":", 2)
+        if path not in self.source_lines:
+            return reference
+        mapped = self.source_lines[path].get(int(line))
+        if mapped is None:
+            raise PageWaitError((reference,), screen_labels=(f"截图源码替换了目标控件所在行：{reference}",))
+        return f"source:{path}:{mapped}:{column}"
 
     def advance_capture_welcome(self, timeout=8):
         # Only the probe in our debug build can authorize this exact welcome screen.
@@ -1039,14 +1093,7 @@ class Device:
             if action.kind == "tap" and action.before and action.expect:
                 options["keyboard_guard"] = action.before
             if action.source_ref and not action.stable_ref:
-                path, line, column = action.source_ref[len("source:"):].rsplit(":", 2)
-                if path in self.source_lines:
-                    mapped = self.source_lines[path].get(int(line))
-                    if mapped is None:
-                        raise PageWaitError((action.source_ref,), screen_labels=(
-                            f"截图源码替换了目标控件所在行：{action.source_ref}",
-                        ))
-                    selector = f"source:{path}:{mapped}:{column}"
+                selector = self.runtime_source_ref(action.source_ref)
             point = self.node(selector, bool(action.reveal) or action.kind == "tap_if_present", **options)
             if not point and action.reveal:
                 for _ in range(3):

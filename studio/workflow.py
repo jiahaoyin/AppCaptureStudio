@@ -739,6 +739,8 @@ def _feedback_for_plan(config, base, device, target, failure, analysis, executio
                 "route_revision": route_revision, "cycle": cycle}
     if live_escalation:
         feedback["live_escalation"] = True
+    if getattr(failure, "resume_identity", None):
+        feedback["resume_identity"] = failure.resume_identity
     suffix = "-device" if live_escalation else ""
     save(base / "repair" / f"feedback-{cycle}-{round_number}{suffix}.json", feedback)
     save(marker, feedback)
@@ -1534,6 +1536,11 @@ def _capture_attempt(job, config, recipe, meta, media, analysis, patch, route_re
             try:
                 check_cancelled(job_id)
                 install_options = {"startup_receipt": startup_receipt} if startup_receipt is not None else {}
+                if (attempt == 0 and operation == "auto" and startup_receipt and analysis
+                        and not revision and not config.get("gallery") and not config.get("rebuild")):
+                    resume = _resume_capture_repair(base, config, recipe, device, apk, analysis, environment, current)
+                    if resume is not None:
+                        install_options["resume"] = resume
                 _capture_targets(job, config, base, recipe, device, apk, media, analysis, current, checkpoints, serial, report,
                                  **install_options)
                 break
@@ -1634,6 +1641,8 @@ def _capture_attempt(job, config, recipe, meta, media, analysis, patch, route_re
                 report(str(exc), "capture")
             elif getattr(exc, "capture_failed", False):
                 report(f"截图验收未通过 · {exc}", "capture")
+            elif getattr(exc, "startup_failed", False) and not action:
+                report(f"启动页面验收未通过 · {exc}", "capture")
             elif last:
                 label = last["label"] or last["kind"]
                 if action and action.get("failure") == "selector_ambiguous":
@@ -1724,6 +1733,18 @@ def _capture_attempt(job, config, recipe, meta, media, analysis, patch, route_re
             if startup_blocker == "consent" and not exhausted:
                 raise ValueError(capture.FIRST_LAUNCH_TERMS) from exc
             raise
+        action = getattr(exc, "action", None) or {}
+        if (startup_receipt and startup_receipt.get("state") == "passed" and not revision and not config.get("gallery")
+                and target and target.id not in current and action.get("kind") == "tap"
+                and action.get("failure") in {"selector_missing", "selector_ambiguous"}
+                and action.get("before") and observed_package == meta["package"]):
+            try:
+                identity = device.capture_process_identity()
+                if isinstance(identity, list):
+                    exc.resume_identity = {"process": identity, "serial": serial, "environment": environment,
+                                           "apk_sha256": meta["sha256"]}
+            except (ValueError, OSError):
+                pass
         try:
             saved = _feedback_for_plan(config, base, device, target, exc, analysis,
                                        recipe.model_dump(), route_revision, current, startup_blocker)
@@ -1735,6 +1756,50 @@ def _capture_attempt(job, config, recipe, meta, media, analysis, patch, route_re
         # The pending repair is durable. If its provider is temporarily down,
         # the next worker attempt resumes it before resource generation.
         return True
+
+
+def _resume_capture_repair(base, config, recipe, device, apk, analysis, environment, current):
+    marker = base / "device-feedback.json"
+    feedback = read(marker) if marker.is_file() else {}
+    identity = feedback.get("resume_identity") or {}
+    if (not identity or feedback.get("applied_fingerprint") != analysis["fingerprint"]
+            or feedback.get("completed_rounds", 0) >= feedback.get("round", 0)
+            or identity.get("environment") != environment or identity.get("serial") != device.cmd[-1]
+            or identity.get("apk_sha256") != device.apk_sha
+            or _digest(feedback.get("execution_injection")) != (config.get("execution_contract") or {}).get("injection_sha256")):
+        return None
+    observation = feedback["observation"]
+    failed = observation.get("action") or {}
+    if (failed.get("failure") not in {"selector_missing", "selector_ambiguous"}
+            or failed.get("tap_point") or failed.get("keyboard_retry")
+            or type(failed.get("index")) is not int):
+        return None
+    prior = Recipe.model_validate(feedback["execution_recipe"])
+    if recipe.model_dump(exclude={"summary", "targets"}) != prior.model_dump(exclude={"summary", "targets"}):
+        return None
+    target_index = next((i for i, target in enumerate(recipe.targets) if target.id == observation.get("target")), -1)
+    step_index = failed["index"] - 1
+    if (not 0 <= target_index < len(prior.targets) or recipe.targets[:target_index] != prior.targets[:target_index]
+            or recipe.targets[target_index].id != prior.targets[target_index].id
+            or set(current) != {target.id for target in recipe.targets[:target_index]}):
+        return None
+    old, new = prior.targets[target_index].steps, recipe.targets[target_index].steps
+    if not 0 <= step_index < min(len(old), len(new)) or old[:step_index] != new[:step_index]:
+        return None
+    before, after = old[step_index], new[step_index]
+    selectors = {"label", "source_ref", "stable_ref", "match_index", "within", "anchor"}
+    if (before == after or before.kind != "tap" or before.reveal
+            or not any(marker.startswith("widget:") for marker in before.before or ())
+            or before.model_dump(exclude=selectors) != after.model_dump(exclude=selectors)):
+        return None
+    try:
+        if not identity.get("process") or device.capture_process_identity() != identity["process"] or not device.installed_apk_matches(apk):
+            return None
+        device.foreground()
+        device.wait_page(before.before, for_capture=True, timeout=3)
+    except (OSError, ValueError):
+        return None
+    return target_index, step_index
 
 
 def _request_capture_fallback(config, base, target, failure, device):
@@ -1798,7 +1863,15 @@ def _reach_entry(recipe, device, base, report, *, startup=False):
             staged = all(stages) and all(action.kind != "tap_if_present" for action in recipe.startup_steps)
             index = 0
             while index < len(recipe.startup_steps):
-                found = index + device.wait_startup_stage(stages[index:]) if staged else index
+                found = index
+                if staged:
+                    alternatives = [_startup_control(device, action) for action in recipe.startup_steps[index:]] if startup else []
+                    options = {}
+                    if any(alternatives):
+                        options["alternatives"] = alternatives
+                    if recipe.entry_excludes:
+                        options["excludes"] = recipe.entry_excludes
+                    found += device.wait_startup_stage(stages[index:], **options)
                 if found == len(recipe.startup_steps):
                     break
                 action = recipe.startup_steps[found]
@@ -1815,12 +1888,37 @@ def _reach_entry(recipe, device, base, report, *, startup=False):
     except capture.PageWaitError as exc:
         exc.target = "setup"
         exc.previous_action = previous_action
+        exc.startup_failed = True
         raise
     return previous_action
 
 
+def _startup_control(device, action):
+    evidence = capture.startup_tap_evidence(action)
+    if not evidence:
+        return ()
+    *labels, reference = evidence
+    try:
+        return (*labels, device.runtime_source_ref(reference))
+    except capture.PageWaitError:
+        return ()
+
+
+def _record_repair_replay(base, analysis, report, detail):
+    path = base / "device-feedback.json"
+    if not analysis or not path.is_file():
+        return
+    feedback = read(path)
+    if (feedback.get("applied_fingerprint") == analysis["fingerprint"]
+            and not feedback.get("live_escalation")
+            and feedback.get("completed_rounds", 0) < feedback.get("round", 0)):
+        feedback["completed_rounds"] = feedback["round"]
+        save(path, feedback)
+        report(f"设备正在复验第 {feedback['round']}/{REPAIR_LIMIT} 次模型修订 · {detail}", "capture")
+
+
 def _capture_targets(job, config, base, recipe, device, apk, media, analysis, current, checkpoints, serial, report,
-                     *, startup_receipt=None):
+                     *, startup_receipt=None, resume=None):
     job_id, operation = job["id"], job["operation"]
     retake_id = _retake_target(operation)
     retake = next((index for index, target in enumerate(recipe.targets, 1) if target.id == retake_id), None)
@@ -1828,7 +1926,13 @@ def _capture_targets(job, config, base, recipe, device, apk, media, analysis, cu
         raise ValueError("当前配方已更新，请重新选择补拍目标")
     required = recipe.targets[:retake] if retake is not None else recipe.targets
     replay = all(target.ready_labels for target in required)
-    if operation in {"auto", "install"} or replay:
+    if resume is not None:
+        report("已核对同一设备、安装、应用进程和来源页，直接从失败动作继续", "capture")
+        _record_repair_replay(base, analysis, report, "沿用已验收的应用进程")
+        if startup_receipt is not None:
+            startup_receipt.update(state="passed", resumed=True)
+            save(base / "clean-startup.json", startup_receipt)
+    elif operation in {"auto", "install"} or replay:
         receipt = base / "forced-install.json"
         installed = read(receipt) if config.get("rebuild") and receipt.is_file() else {}
         batch_apk = {"sha256": device.apk_sha, "serial": serial} if config.get("rebuild") else None
@@ -1864,15 +1968,7 @@ def _capture_targets(job, config, base, recipe, device, apk, media, analysis, cu
             save(startup_path, startup_receipt)
         if operation == "install":
             return mark(job_id,"attention","应用已启动，可以选择截图目标补拍")
-        feedback_path = base / "device-feedback.json"
-        if analysis and feedback_path.is_file():
-            feedback = read(feedback_path)
-            if (feedback.get("applied_fingerprint") == analysis["fingerprint"]
-                    and not feedback.get("live_escalation")
-                    and feedback.get("completed_rounds", 0) < feedback.get("round", 0)):
-                feedback["completed_rounds"] = feedback["round"]
-                save(feedback_path, feedback)
-                report(f"设备正在复验第 {feedback['round']}/{REPAIR_LIMIT} 次模型修订 · 已启动本轮应用", "capture")
+        _record_repair_replay(base, analysis, report, "已启动本轮应用")
         if (config.get("mode") == "source" and analysis and not recipe.entry_ready
                 and device.advance_capture_welcome() is True):
             report("已识别并处理截图包首启 Continue 页面，正在验证业务页面", "capture")
@@ -1915,7 +2011,8 @@ def _capture_targets(job, config, base, recipe, device, apk, media, analysis, cu
     pending = retake if retake is not None else max(
         (index for index, target in enumerate(recipe.targets, 1)
          if target.id not in current), default=0)
-    for target_index, target in enumerate(recipe.targets, 1):
+    start, resume_step = resume or (0, 0)
+    for target_index, target in enumerate(recipe.targets[start:], start + 1):
         if target_index > pending or (not replay and target_index != retake):
             continue
         restoring = (operation == "auto" and target.id in current) or (retake is not None and target_index < retake)
@@ -1938,7 +2035,8 @@ def _capture_targets(job, config, base, recipe, device, apk, media, analysis, cu
                     run_steps = False
                     report(f"{target.title} · 当前页面已通过验收，跳过重复操作", "capture")
             if run_steps:
-                for step_index, action in enumerate(target.steps, 1):
+                first = resume_step if target_index == start + 1 else 0
+                for step_index, action in enumerate(target.steps[first:], first + 1):
                     report(f"{target.title} · 操作 {step_index}/{len(target.steps)} · {action.label or '返回'}")
                     previous_action = _capture_step(device, action, step_index, base, target.id)
             if target.ready_labels:
@@ -2007,7 +2105,10 @@ def _capture_step(device, action, index, base=None, target=None):
         if not skipped and action.before:
             failure = "wrong_source_page"
             try:
-                device.wait_page(action.before, timeout=3 if action.kind == "tap_if_present" else 8)
+                options = {}
+                if target == "startup" and (control := _startup_control(device, action)):
+                    options["startup_control"] = control
+                device.wait_page(action.before, timeout=3 if action.kind == "tap_if_present" else 8, **options)
             except capture.PageWaitError:
                 if action.kind != "tap_if_present":
                     raise

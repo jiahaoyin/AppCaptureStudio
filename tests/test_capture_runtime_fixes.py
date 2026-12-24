@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 from PIL import Image
 
 from studio import build, recovery
-from studio.capture import DemoNotReady, Device, ForegroundLost, PageWaitError
+from studio.capture import DemoNotReady, Device, ForegroundLost, PageWaitError, startup_tap_evidence
 from studio.common import read, save
 from studio.models import Action, Target
 
@@ -184,6 +184,30 @@ class CaptureRuntimeFixes(unittest.TestCase):
         d.foreground = Mock(side_effect=ForegroundLost(d.package, "com.nolvi_app.android"))
         with self.assertRaises(ForegroundLost):
             d.wait_page(["NIREL"])
+
+    def test_startup_fallback_requires_the_declared_control_in_the_same_terms_view(self):
+        action = Action(kind="tap", label="Agree", source_ref="source:lib/terms.dart:9:3",
+                        before=["widget:TermsOverlay", "Terms & Privacy", "Agree"], expect=["widget:HomePage", "Home"])
+        d = self.device([])
+        terms = [{"label": label, "owners": ["Shell"], "x": 15, "y": 500}
+                 for label in ("Terms & Privacy", "Agree", action.source_ref)]
+        home = {"label": "Home", "owners": ["HomePage"]}
+        evidence = startup_tap_evidence(action)
+        stages = [action.before, action.expect]
+        for name, rows in (("valid", [home, *terms]), ("missing", [home, *terms[:2]]),
+                           ("duplicate", [home, *terms, dict(terms[-1], x=25)])):
+            with self.subTest(name=name):
+                d.flutter_labels = Mock(return_value=rows)
+                clock = count(step=.4)
+                with patch("studio.capture.time.monotonic", side_effect=lambda: next(clock)), patch("studio.capture.time.sleep"):
+                    if name == "valid":
+                        self.assertEqual(d.wait_startup_stage(stages, timeout=2, alternatives=[evidence]), 0)
+                        d.wait_page(action.before, timeout=2, startup_control=evidence)
+                    else:
+                        with self.assertRaises(PageWaitError) as seen:
+                            d.wait_startup_stage(stages, timeout=2, alternatives=[evidence])
+                        self.assertEqual(seen.exception.blocked_by, ("首启流程尚未结束",))
+                        self.assertFalse(seen.exception.missing)
 
 
 class LocalDependencySnapshotTests(unittest.TestCase):
