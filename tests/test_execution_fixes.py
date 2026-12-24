@@ -290,6 +290,57 @@ class ExecutionBoundary(unittest.TestCase):
         self.assertEqual(read(self.base / "analysis.json"), analysis)
         self.assertNotIn("applied_fingerprint", read(self.base / "device-feedback.json"))
 
+    def test_prepare_consumes_pending_repair_from_the_exact_frozen_execution(self):
+        from studio.planning import document_identity
+
+        bundle = self.base / "bundle"
+        config = dict(self.config, fusion_id="record", source=str(self.base), platform={
+            "document": {"text": "source"}, "record": {"feishu_record_id": "record"}})
+        plan = self.recipe.model_dump()
+        injection = {"preferences": [], "resources": []}
+        analysis = dict(fingerprint="executed-repair", compiler_version=2, recipe=plan, injection=injection,
+                        document_sha256=document_identity(config)["sha256"], guidance_id=0,
+                        compiled_sha256=flow._digest([plan, injection]), commit=config["commit"],
+                        platform_record={"feishu_record_id": "record"})
+        meta = dict(self.meta, analysis_fingerprint=analysis["fingerprint"],
+                    probe_signature=flow.PROBE_SIGNATURE, build_compatibility=flow.FLUTTER_BUILD_COMPATIBILITY)
+        route = "revision-before-the-previous-model-repair"
+        contract = flow._execution_contract(config, self.recipe, meta, injection, "model:repair", "model", route)
+        config["execution_contract"] = contract
+        observation = {"target": "view-2", "missing": ["Heading 2"]}
+        feedback = dict(fingerprint=analysis["fingerprint"], route_revision=route, observation=observation,
+                        execution_recipe=plan, execution_injection=injection, round=2, completed_rounds=1)
+        save(self.base / "analysis.json", analysis)
+        save(self.base / "device-feedback.json", feedback)
+        save(bundle / "build_attestation.json", meta)
+        save(bundle / "execution_contract.json", contract)
+        save(bundle / "injection_plan.json", {"decision": injection})
+        self.assertTrue(flow._pending_matches_execution(config, analysis, feedback, bundle))
+        for change in ({"execution_recipe": dict(plan, summary="Different plan")},
+                       {"execution_injection": {}}, {"applied_fingerprint": "already-used"},
+                       {"fingerprint": "old-analysis"}, {"route_revision": "old-batch"}):
+            with self.subTest(change=change):
+                self.assertFalse(flow._pending_matches_execution(config, analysis, dict(feedback, **change), bundle))
+        apk = bundle / "capture.apk"
+        original = apk.read_bytes()
+        apk.write_bytes(b"drifted APK")
+        self.assertFalse(flow._pending_matches_execution(config, analysis, feedback, bundle))
+        apk.write_bytes(original)
+
+        job = dict(flow.get("job"), config=json.dumps(config))
+        with patch.object(flow, "flutter_path", return_value=self.base / "bin/flutter"), \
+                patch.object(flow, "source_patch", return_value=None), \
+                patch.object(flow.agent, "production_context", return_value={"guidance_id": 0}), \
+                patch("studio.planning.evidence", return_value={"navigation_evidence": {}}), \
+                patch("studio.planning.analyze", side_effect=ValueError("captured request")) as analyze, \
+                patch("studio.seeding.materialize") as materialize:
+            with self.assertRaisesRegex(ValueError, "captured request"):
+                flow._prepare(job)
+        analyze.assert_called_once()
+        self.assertEqual(analyze.call_args.args[0]["observations"], observation)
+        self.assertEqual(analyze.call_args.args[0]["reference_recipe"], plan)
+        materialize.assert_not_called()
+
     def test_retry_budgets_do_not_reset_when_failure_categories_alternate(self):
         for cycle in range(3):
             for stage, message in (("analysis", "HTTP 429"), ("device", "error: closed")):
@@ -336,6 +387,35 @@ class ExecutionBoundary(unittest.TestCase):
                                            analysis, wrapper, "route")
         self.assertIs(result, True)
         feedback.assert_called_once()
+
+    def test_failed_photo_preserves_its_ocr_without_reporting_a_failed_tap(self):
+        device = Mock(package=self.meta["package"])
+        device.foreground_package.return_value = self.meta["package"]
+        device.runtime_failure.return_value = None
+        failure = capture.PageWaitError(["widget:Page", "Me"], ["widget:Page"], screenshot=True)
+        failure.target = "view-0"
+        failure.capture_failed = True
+        failure.previous_action = {"index": 1, "kind": "tap", "label": "Me", "tap_point": [1, 2]}
+        failure.snapshot = b"the captured frame"
+        failure.ocr_rows = [{"text": "Me", "confidence": .82}]
+        config = dict(self.config, execution_contract={"repair_policy": "model"},
+                      capture_tab_labels={"Page": "Me"})
+        with patch.object(flow, "Device", return_value=device), \
+                patch.object(flow, "_capture_targets", side_effect=failure), \
+                patch.object(flow, "_feedback_for_plan", return_value=True), \
+                patch.object(flow, "save_failure_frame", return_value={"file": "frame.jpg"}) as save_frame, \
+                patch("studio.ocr.read_screen") as ocr:
+            self.assertIs(flow._capture_attempt(flow.get("job"), config, self.recipe, self.meta, [],
+                                                {"fingerprint": "run"}, None, "route"), True)
+        self.assertEqual(device.capture_tab_labels, {"Page": "Me"})
+        save_frame.assert_called_once_with(self.base, failure.snapshot)
+        ocr.assert_not_called()
+        incident = read(self.base / "navigation-failure.json")
+        self.assertEqual(incident["ocr"], failure.ocr_rows)
+        self.assertEqual(incident["previous_action"], failure.previous_action)
+        messages = [event["message"] for event in flow.job_events("job")]
+        self.assertTrue(any("截图验收未通过" in message for message in messages))
+        self.assertFalse(any("操作已发送，未观察到目标页面" in message for message in messages))
 
     def test_package_mismatch_stops_before_install(self):
         config = {"platform": {"record": {"package_name": "com.example.app"}}}

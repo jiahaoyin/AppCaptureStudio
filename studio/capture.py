@@ -43,6 +43,17 @@ def page_marker_pattern(marker):
     return re.compile(rf"(?<![A-Za-z0-9]){text}(?![A-Za-z0-9])")
 
 
+def capture_blockers(labels, required, excludes):
+    visible = [label_text(text) for text in labels]
+    rejected = [label for label in excludes if any(label_text(label) in text for text in visible)]
+    rejected.extend(label for label in labels if LOADING_LABEL.fullmatch(label.strip()))
+    if not any(EMPTY_LABEL.fullmatch(label.strip()) for label in required):
+        rejected.extend(label for label in labels if EMPTY_LABEL.fullmatch(label.strip()))
+    if blocker := Device.startup_blocker(labels):
+        rejected.append("首启流程尚未结束：" + blocker)
+    return tuple(dict.fromkeys(rejected))
+
+
 def devices():
     lines = run([tool("adb"), "devices", "-l"]).decode().splitlines()
     result = []
@@ -57,7 +68,7 @@ def devices():
 
 class PageWaitError(ValueError):
     def __init__(self, labels, matched=(), *, screenshot=False, blocked_by=(), screen_labels=(),
-                 candidate_count=0, candidates=(), missing_anchor=None):
+                 candidate_count=0, candidates=(), missing_anchor=None, unsettled=False):
         self.labels = tuple(labels)
         self.matched = tuple(matched)
         self.missing = tuple(label for label in self.labels if label not in self.matched)
@@ -65,6 +76,7 @@ class PageWaitError(ValueError):
         self.screen_labels = tuple(screen_labels)
         self.candidate_count = candidate_count
         self.candidates = tuple(candidates)
+        self.unsettled = unsettled
         description = "、".join(self.missing or self.labels)
         if missing_anchor:
             super().__init__(f"等待页面控件超时：{description}（未在同一实例验证锚点「{missing_anchor}」）")
@@ -74,6 +86,9 @@ class PageWaitError(ValueError):
             return
         if self.blocked_by:
             super().__init__("等待截图页面超时，仍显示：" + "、".join(self.blocked_by))
+            return
+        if unsettled:
+            super().__init__("页面标记已齐全，未能确认画面稳定")
             return
         action = "等待截图页面超时，未同时看到" if screenshot else "等待页面控件超时"
         super().__init__(f"{action}：{description}")
@@ -156,6 +171,7 @@ class Device:
         self.keyboard_guard_intervened = False
         self.ocr_fallback_used = False
         self.soft_demo_missing = ()
+        self.capture_tab_labels = {}
 
     def run_as(self):
         return ("run-as", self.package)
@@ -564,7 +580,8 @@ class Device:
             return next(iter(points)), 1
         return None, len(points)
 
-    def wait_page(self, labels, *, excludes=(), for_capture=False, timeout=22, startup=False, handle_startup=True):
+    def wait_page(self, labels, *, excludes=(), for_capture=False, timeout=22, startup=False, handle_startup=True,
+                  capture_tab=None):
         labels = tuple(labels)
         if not labels:
             return
@@ -572,14 +589,23 @@ class Device:
         # Match independent words so “All” cannot match “Install”.
         patterns = [page_marker_pattern(label) for label in labels]
         scopes = [label[7:] for label in labels if label.startswith("widget:")]
+        tab_marker = capture_tab if for_capture and len(scopes) == 1 else None
         rejected = ()
         best = ()
         visible = ()
         last_visible = ()
         stable_since = None
+        stable_match = None
+        extra_observation = False
         handled_blocker = False
         next_focus_check = 0.0
-        while time.monotonic() < end:
+        while True:
+            now = time.monotonic()
+            if now >= end:
+                if not for_capture or stable_since is None or extra_observation:
+                    break
+                extra_observation = True
+                end = now + 3
             observations = None
             # Another job or a restored Android activity can steal the same
             # emulator after an action has been sent. Stop immediately on a
@@ -616,7 +642,7 @@ class Device:
                     visible = tuple(row["label"] for row in rows)
             else:
                 snapshots = self.page_snapshots(end, observations=observations) if observations is not None else self.page_snapshots(end)
-            has_match = False
+            clean_match = None
             # Positive markers must coexist in one observation; an independently
             # observed overlay, loading state or explicit exclusion vetoes that frame.
             capture_veto = ()
@@ -626,14 +652,9 @@ class Device:
                     [row["label"] for row in rows] if scopes else
                     [label for snapshot in snapshots for label in snapshot]
                 ))
-                visible_text = [label_text(text) for text in whole_screen]
-                capture_veto = tuple(label for label in excludes if any(label_text(label) in text for text in visible_text))
-                capture_veto += tuple(label for label in whole_screen if LOADING_LABEL.fullmatch(label.strip()))
-                if not any(EMPTY_LABEL.fullmatch(label.strip()) for label in labels):
-                    capture_veto += tuple(label for label in whole_screen if EMPTY_LABEL.fullmatch(label.strip()))
-                if blocker := self.startup_blocker(whole_screen):
-                    capture_veto += ("首启流程尚未结束：" + blocker,)
-                capture_veto = tuple(dict.fromkeys(capture_veto))
+                capture_veto = capture_blockers(whole_screen, labels, excludes)
+                if capture_veto:
+                    rejected = capture_veto
                 if whole_screen:
                     last_visible = whole_screen
             for snapshot in snapshots:
@@ -644,7 +665,10 @@ class Device:
                 texts = [label_text(text) for text in snapshot]
                 matched = tuple(label for label, pattern in zip(labels, patterns)
                                 if any(pattern.search(text) for text in texts))
-                if matched == labels:
+                # Only a source-verified bottom Tab can be checked outside its
+                # widget. The actual screenshot must confirm that one label.
+                needs_tab_ocr = tab_marker is not None and matched == tuple(label for label in labels if label != tab_marker)
+                if matched == labels or needs_tab_ocr:
                     if for_capture:
                         rejected = capture_veto
                     else:
@@ -658,16 +682,22 @@ class Device:
                         if for_capture:
                             self.check_feedback(whole_screen)
                         stable_for = .8 if startup else .3 if for_capture else 0
-                        if not stable_for or (stable_since is not None and time.monotonic() - stable_since >= stable_for):
-                            return
-                        has_match = True
+                        mode = "tab_ocr" if needs_tab_ocr else "probe"
+                        if not stable_for or (stable_since is not None and stable_match == mode
+                                              and time.monotonic() - stable_since >= stable_for):
+                            return tab_marker if needs_tab_ocr else None
+                        clean_match = mode
                 if len(matched) > len(best):
                     best = matched
                     visible = snapshot
-            if has_match:
-                stable_since = stable_since if stable_since is not None else time.monotonic()
+            if clean_match:
+                if stable_since is None or stable_match != clean_match:
+                    stable_since = time.monotonic()
             else:
                 stable_since = None
+            stable_match = clean_match
+            if extra_observation:
+                break
             time.sleep(.35)
         if not rejected and not for_capture and not startup and best:
             missing = tuple(label for label in labels if label not in best)
@@ -675,8 +705,9 @@ class Device:
                 self.ocr_fallback_used = True
                 return
         if rejected:
-            raise PageWaitError(labels, labels, screenshot=True, blocked_by=rejected, screen_labels=last_visible or visible)
-        raise PageWaitError(labels, best, screenshot=True, screen_labels=last_visible or visible)
+            raise PageWaitError(labels, best, screenshot=True, blocked_by=rejected, screen_labels=last_visible or visible)
+        raise PageWaitError(labels, best, screenshot=True, screen_labels=last_visible or visible,
+                            unsettled=for_capture and best == labels)
 
     def _ocr_can_complete_page(self, labels, matched, missing, visible):
         """Use OCR as a secondary transition check when the probe omits plain text."""
@@ -1036,9 +1067,16 @@ class Device:
 
     def wait_target(self, target, *, for_capture=False, timeout=22):
         self.soft_demo_missing = ()
+        options = {}
+        if for_capture:
+            scopes = [label[7:] for label in target.ready_labels if label.startswith("widget:")]
+            tab_label = getattr(self, "capture_tab_labels", {}).get(scopes[0]) if len(scopes) == 1 else None
+            if tab_label:
+                options["capture_tab"] = next((label for label in target.ready_labels
+                                               if label_text(label) == label_text(tab_label)), None)
         try:
-            self.wait_page((*target.ready_labels, *target.demo_ready), excludes=target.ready_excludes,
-                           for_capture=for_capture, timeout=timeout)
+            return self.wait_page((*target.ready_labels, *target.demo_ready), excludes=target.ready_excludes,
+                                  for_capture=for_capture, timeout=timeout, **options)
         except PageWaitError as exc:
             if (target.demo_ready and set(target.ready_labels) <= set(exc.matched)
                     and set(target.demo_ready).intersection(exc.missing) and not exc.blocked_by):
@@ -1066,8 +1104,9 @@ class Device:
         self.foreground()
         self.hide_keyboard()
         time.sleep(.55)
+        ocr_marker = None
         if target.ready_labels or target.demo_ready:
-            self.wait_target(target, for_capture=True)
+            ocr_marker = self.wait_target(target, for_capture=True)
         else:
             # Old hand-authored tasks may have no page marker. They remain
             # available for manual evaluation, but a blank/loading page is not a candidate.
@@ -1091,6 +1130,8 @@ class Device:
             if max(ImageStat.Stat(thumb).stddev) < 5:
                 raise CapturePresentationError("画面近乎纯色，需核实页面加载完成或更换可验收的截图目标",
                                                picture_issue="near_blank", snapshot=data)
+        if ocr_marker:
+            self._verify_capture_tab(data, ocr_marker, target, height)
         folder.mkdir(parents=True, exist_ok=True)
         comparisons = folder.glob("*.png") if comparison_files is None else comparison_files
         for other in comparisons:
@@ -1114,7 +1155,32 @@ class Device:
             result["demo_unobserved"] = list(self.soft_demo_missing)
         if target.demo_ready:
             result["demo_ready"] = target.demo_ready
+        if ocr_marker:
+            result["ocr_verified_tab"] = ocr_marker
         return result
+
+    def _verify_capture_tab(self, data, marker, target, height):
+        from .ocr import read_screen
+
+        labels = (*target.ready_labels, *target.demo_ready)
+        matched = tuple(label for label in labels if label != marker)
+        try:
+            rows = read_screen(data)
+        except (ImportError, OSError, ValueError, RuntimeError):
+            rows = []
+        texts = [row["text"] for row in rows]
+        try:
+            blocked = capture_blockers(texts, labels, target.ready_excludes)
+            if blocked:
+                raise PageWaitError(labels, matched, screenshot=True, blocked_by=blocked, screen_labels=texts)
+            self.check_feedback(texts)
+            if not any(row.get("confidence", 0) >= .85 and label_text(row["text"]) == label_text(marker)
+                       and row.get("polygon") and min(y for _, y in row["polygon"]) >= height * .87 for row in rows):
+                raise PageWaitError(labels, matched, screenshot=True, screen_labels=texts)
+        except PageWaitError as exc:
+            exc.snapshot = data
+            exc.ocr_rows = rows
+            raise
 
 
 def thumbnail(image):

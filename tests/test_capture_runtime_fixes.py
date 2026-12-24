@@ -1,8 +1,12 @@
 import subprocess
 import tempfile
 import unittest
+from io import BytesIO
+from itertools import count
 from pathlib import Path
 from unittest.mock import Mock, patch
+
+from PIL import Image
 
 from studio import build, recovery
 from studio.capture import DemoNotReady, Device, ForegroundLost, PageWaitError
@@ -75,6 +79,78 @@ class CaptureRuntimeFixes(unittest.TestCase):
                 ["Me"],
                 ["widget:HomePage", "SunnyGuest"],
             ))
+
+    def test_scoped_tab_ocr_validates_only_the_saved_frame_and_preserves_capture_guards(self):
+        target = Target(id="profile", title="Profile", ready=["Me", "widget:ProfilePage", "My Posts"],
+                        ready_excludes=["Error dialog"], demo_ready=["Demo item"])
+        profile = [{"label": value, "owners": ["ProfilePage"]} for value in ("My Posts", "Demo item")]
+        tab = {"label": "Me", "owners": ["Shell"]}
+        bottom_text = {"text": "Me", "confidence": .99, "polygon": [[10, 570], [60, 570], [60, 595], [10, 595]]}
+        image = Image.new("RGB", (320, 640), "white")
+        image.paste("navy", (0, 0, 160, 640))
+        png = BytesIO()
+        image.save(png, "PNG")
+        frame = png.getvalue()
+        cases = [
+            ("valid", profile, [bottom_text], True, True),
+            ("all_in_probe", [*profile, {"label": "Me", "owners": ["ProfilePage"]}], [], True, False),
+            ("wrong_page", [{"label": "My Posts", "owners": ["OtherPage"]}], [bottom_text], False, False),
+            ("missing_body", profile[1:], [bottom_text, {"text": "My Posts"}], False, False),
+            ("missing_demo", profile[:1], [bottom_text], False, False),
+            ("loading_probe", [*profile, {"label": "Loading...", "owners": ["Overlay"]}], [bottom_text], False, False),
+            ("same_text_in_body", profile, [dict(bottom_text, polygon=[[10, 100], [60, 110]])], False, True),
+            ("low_confidence", profile, [dict(bottom_text, confidence=.83)], False, True),
+            ("name_substring", profile, [dict(bottom_text, text="About Me")], False, True),
+            ("empty_pixels", profile, [bottom_text, {"text": "No photos yet"}], False, True),
+            ("popup_pixels", profile, [bottom_text, {"text": "Error dialog"}], False, True),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            for name, labels, ocr_rows, succeeds, uses_ocr in cases:
+                with self.subTest(name=name):
+                    d = self.device([])
+                    d.check_feedback = Device.check_feedback
+                    d.capture_tab_labels = {"ProfilePage": "Me"}
+                    d.flutter_labels = Mock(return_value=[*labels, tab])
+                    d.foreground = Mock()
+                    d.hide_keyboard = Mock()
+                    d.keyboard_visible = Mock(return_value=False)
+                    d.adb = Mock(return_value=frame)
+                    directory_path = Path(directory) / name
+                    clock = count(step=.4)
+                    with patch("studio.capture.time.monotonic", side_effect=lambda: next(clock)), \
+                            patch("studio.capture.time.sleep"), patch("studio.ocr.read_screen", return_value=ocr_rows) as ocr:
+                        if succeeds:
+                            receipt = d.photograph(target, directory_path)
+                            self.assertEqual(receipt.get("ocr_verified_tab"), "Me" if uses_ocr else None)
+                            self.assertEqual((directory_path / receipt["file"]).read_bytes(), frame)
+                        else:
+                            with self.assertRaises(PageWaitError) as seen:
+                                d.photograph(target, directory_path)
+                            self.assertFalse(directory_path.exists())
+                            if uses_ocr:
+                                self.assertEqual(seen.exception.snapshot, frame)
+                                self.assertEqual(seen.exception.ocr_rows, ocr_rows)
+                        if uses_ocr:
+                            ocr.assert_called_once_with(frame)
+                        else:
+                            ocr.assert_not_called()
+
+    def test_late_clean_capture_gets_one_more_stability_observation(self):
+        d = self.device([["Publish"]])
+        for last_frame in (["Publish"], ["Publish", "Loading..."], ["Different page"]):
+            with self.subTest(last_frame=last_frame):
+                d.page_snapshots.reset_mock()
+                d.page_snapshots.side_effect = [[["Publish"]], [last_frame]]
+                ticks = iter((0., .9, .92, 1.28, 1.29))
+                with patch("studio.capture.time.monotonic", side_effect=lambda: next(ticks)), patch("studio.capture.time.sleep"):
+                    if last_frame == ["Publish"]:
+                        d.wait_page(["Publish"], for_capture=True, timeout=1)
+                    else:
+                        with self.assertRaises(PageWaitError) as seen:
+                            d.wait_page(["Publish"], for_capture=True, timeout=1)
+                        self.assertEqual(seen.exception.unsettled, last_frame == ["Different page"])
+                        self.assertEqual(recovery.classify(seen.exception, "capture")[0], "page")
+                self.assertEqual(d.page_snapshots.call_count, 2)
 
     def test_populated_page_missing_demo_marker_is_soft_failure(self):
         d = Device.__new__(Device)

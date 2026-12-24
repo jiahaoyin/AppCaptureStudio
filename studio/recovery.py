@@ -63,7 +63,7 @@ def classify(exc, stage):
         if re.search(r"未连接|启动超时|ADB 恢复超时|device offline|no devices|device .* not found|"
                      r"秒内未响应|失去连接|断开连接|设备暂时不可用|cannot connect to daemon|failed to start daemon", message, re.I):
             return "device", concise(message)
-        if "演示内容未就绪 · " in message or message.startswith(("等待页面控件超时", "等待截图页面超时", "画面近乎纯色", "截图选题校验未通过",
+        if "演示内容未就绪 · " in message or message.startswith(("等待页面控件超时", "等待截图页面超时", "页面标记已齐全", "画面近乎纯色", "截图选题校验未通过",
                                "系统选图器已打开", "已点击批次原图", "选图步骤未打开")):
             return "page", concise(message)
     return "configuration", concise(message) if message else type(exc).__name__

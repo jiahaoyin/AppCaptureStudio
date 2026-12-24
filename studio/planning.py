@@ -328,22 +328,29 @@ def _custom_indexed_tabs(source, code, pairs):
         if end is None:
             continue
         body = code[match.start():end]
+        signature = re.match(rf"\s*IconData\s+{_IDENTIFIER}\s*,\s*String\s+({_IDENTIFIER})\s*\)",
+                             code[match.end():body_start])
         for state_name, destinations in stacks:
             parameter = match[2]
             if not re.search(
                 rf"\b{re.escape(state_name)}\s*=\s*{re.escape(parameter)}\b", body
             ):
                 continue
-            detector = re.search(r"\bGestureDetector\s*\(", body)
-            if detector is None:
+            detectors = list(re.finditer(r"\bGestureDetector\s*\(", body))
+            if not detectors:
                 continue
-            helpers.append((match[1], parameter, state_name, destinations,
-                            match.start() + detector.start()))
+            detector = detectors[0]
+            detector_end = pairs.get(match.start() + detector.end() - 1, match.start() + detector.end())
+            renders_label = bool(len(detectors) == 1 and signature and re.search(
+                rf"\bText\s*\(\s*{re.escape(signature[1])}\b",
+                code[match.start() + detector.end():detector_end],
+            ))
+            helpers.append((match[1], destinations, match.start() + detector.start(), renders_label))
             break
     if not helpers:
         return [], []
 
-    for helper, parameter, state_name, destinations, detector_offset in helpers:
+    for helper, destinations, detector_offset, renders_label in helpers:
         calls = []
         for call in re.finditer(
             rf"\b{re.escape(helper)}\s*\(\s*(\d+)\s*,\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)",
@@ -352,14 +359,20 @@ def _custom_indexed_tabs(source, code, pairs):
             index = int(call[1])
             if index >= len(destinations):
                 continue
-            calls.append((index, call[2], call.start()))
+            label = None
+            if renders_label:
+                literal = re.match(r"""\s*,\s*(['"])([^'"\x24\\\r\n]{1,80})\1\s*\)""",
+                                   source[call.end():call.end() + 100])
+                if literal and not SENSITIVE.search(literal[2]):
+                    label = literal[2].strip()
+            calls.append((index, call[2], label))
         if len(calls) != len(destinations) or {item[0] for item in calls} != set(range(len(destinations))):
             continue
         line = code.count("\n", 0, detector_offset) + 1
         column = detector_offset - code.rfind("\n", 0, detector_offset)
         tabs = []
         controls = []
-        for index, icon_name, _ in sorted(calls):
+        for index, icon_name, label in sorted(calls):
             tab = {
                 "bar": helper,
                 "index": index,
@@ -370,6 +383,10 @@ def _custom_indexed_tabs(source, code, pairs):
                 "declaration_line": line,
                 "declaration_column": column,
             }
+            if label:
+                tab["label"] = label
+                tab["indexed_navigation"] = True
+                tab["shared_builder"] = True
             tabs.append(tab)
             controls.append({
                 "widget": "GestureDetector",
@@ -1578,6 +1595,16 @@ def normalize_indexed_tab_actions(recipe, proof, *, verified_prefix, warnings):
             action.label = tab["label"]
 
 
+def navigation_tab_labels(navigation):
+    """Return only unambiguous labels explicitly bound to a Tab's page."""
+    candidates = {}
+    for data in navigation.values():
+        for tab in data.get("main_tabs", ()):
+            if tab.get("indexed_navigation") and tab.get("label"):
+                candidates.setdefault(tab["page"], []).append(tab["label"])
+    return {page: labels[0] for page, labels in candidates.items() if len(labels) == 1}
+
+
 def compose_capture_fallback(recipe, proposal):
     """Replace one slot and, when needed, the navigation to its immediate successor."""
     if not isinstance(proposal, dict) or set(proposal) - {"replaces", "target", "next_steps"}:
@@ -1682,7 +1709,7 @@ def _bind_runtime_tab(action, navigation):
 
 
 def _bind_source_indexed_tab(action, navigation):
-    """Bind a custom Row/helper tab to its source location and fixed index."""
+    """Bind a custom Tab to its shared builder or existing positional selector."""
     if action.kind not in {"tap", "tap_if_present"} or not action.expect:
         return False
     if any((action.stable_ref, action.anchor, action.match_index, action.source_ref)):
@@ -1693,10 +1720,20 @@ def _bind_source_indexed_tab(action, navigation):
         for tab in evidence.get("main_tabs", ()):
             if tab.get("runtime_icon") or not tab.get("line") or destinations and tab["page"] not in destinations:
                 continue
+            if tab.get("shared_builder") and (action.within or action.label.casefold() not in (
+                    tab["label"].casefold(), f"icon:{tab.get('icon', '')}".casefold())):
+                continue
             candidates.append((path, tab))
     if len(candidates) != 1:
         return False
     path, tab = candidates[0]
+    if tab.get("shared_builder"):
+        # A shared builder may have a separate button between tabs. Anchor on
+        # its rendered label instead of relying on positional tab indices.
+        action.label = tab["label"]
+        action.source_ref = f"source:{path}:{tab['line']}:{tab['column']}"
+        action.anchor = tab["label"]
+        return True
     reference = f"source:{path}:{tab['line']}:{tab['column']}"
     action.label = reference
     action.source_ref = reference
@@ -2338,6 +2375,7 @@ def analyze(config,base,report):
         "同一个文件可能包含页面和多个列表项组件，不要因而换掉已选好的主 Tab。"
         "用 before 验证点击前同一视口，expect 验证点击结果，ready 验证可拍画面。优先用 widget:类名加独有正文。"
         "定位优先用已经证实的唯一 key/semantics 或原文。仅图标的 Tab 优先用 main_tabs 的 runtime_icon 加所在栏 within。"
+        "底栏标签用于点击入口。截图 ready 优先使用实际页面组件及其内部显示的独有内容，不把导航壳的标签当作页面正文。"
         "只有源码图标时，优先从 indexed_controls 引用实际可点击父控件的 source_ref，也可自行读取源码核实。"
         "同一源码行会生成多个控件。列表项或共享构建方法的点击用 source_ref 加 anchor，"
         "anchor 必须是目标实例内独有的实际标题或探针支持的 icon:，不能使用人造描述。"

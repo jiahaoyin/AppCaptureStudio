@@ -7,7 +7,7 @@ from studio.analysis_evidence import startup_controls
 from studio.models import Action, Recipe
 from studio.planning import (
     RouteContinuityError, TabCoverageError, bind_source_routes, navigation_evidence, validate_action_contract,
-    normalize_duplicate_demo_markers, normalize_keyboard_transitions, normalize_tab_target_budget, validate_plan, validate_repair_prefix,
+    navigation_tab_labels, normalize_duplicate_demo_markers, normalize_keyboard_transitions, normalize_tab_target_budget, validate_plan, validate_repair_prefix,
     validate_repair_progress, validate_startup_controls, validate_tab_coverage,
 )
 from studio.source_patches import capture_source_patch, startup_wrapper
@@ -133,6 +133,48 @@ class NavigationEvidenceTests(unittest.TestCase):
         bind_source_routes(recipe, nav)
         self.assertEqual(recipe.targets[1].steps[0].model_dump()["match_index"], 2)
         self.assertEqual(recipe.targets[3].steps[0].model_dump()["source_ref"], "source:lib/shell.dart:99:12")
+
+    def test_labeled_shared_builder_binds_tab_even_with_a_separate_button_in_the_row(self):
+        source = """
+        class Shell extends State<Shell> {
+          int selected = 0;
+          Widget build(BuildContext context) => Scaffold(
+            body: IndexedStack(index: selected, children: [FeedPage(), StudioPage(), ProfilePage()]),
+            bottomNavigationBar: Row(children: [
+              _buildTab(0, FontAwesomeIcons.images, 'Feed'),
+              _buildTab(1, FontAwesomeIcons.wind, 'Studio'),
+              GestureDetector(onTap: compose, child: Text('Publish')),
+              _buildTab(2, FontAwesomeIcons.solidUser, 'Me'),
+            ]),
+          );
+          Widget _buildTab(int index, IconData icon, String label) {
+            return GestureDetector(onTap: () => setState(() => selected = index),
+              child: Column(children: [FaIcon(icon), Text(label)]));
+          }
+        }
+        """
+        proof = navigation_evidence(source, [])
+        nav = {"lib/shell.dart": proof}
+        self.assertEqual(navigation_tab_labels(nav), {"FeedPage": "Feed", "StudioPage": "Studio", "ProfilePage": "Me"})
+        self.assertEqual(navigation_tab_labels(dict(nav, **{"lib/another_shell.dart": proof})), {})
+        recipe = Recipe(targets=[
+            {"id": "feed", "title": "Feed", "ready": "Feed"},
+            {"id": "studio", "title": "Studio", "ready": "Studio",
+             "steps": [{"kind": "tap", "label": "icon:wind", "expect": ["widget:StudioPage"]}]},
+            {"id": "publish", "title": "Publish", "ready": "Publish",
+             "steps": [{"kind": "tap", "label": "Publish", "expect": ["widget:ComposePage"]}]},
+            {"id": "me", "title": "Me", "ready": "Me",
+             "steps": [{"kind": "tap", "label": "Me", "expect": ["widget:ProfilePage"]}]},
+        ])
+        bind_source_routes(recipe, nav)
+        studio, publish, me = [item.steps[0] for item in recipe.targets[1:]]
+        self.assertEqual((studio.label, studio.anchor), ("Studio", "Studio"))
+        self.assertEqual((me.label, me.anchor), ("Me", "Me"))
+        self.assertEqual(studio.source_ref, "source:lib/shell.dart:14:20")
+        self.assertEqual(me.source_ref, studio.source_ref)
+        self.assertIsNone(me.match_index)
+        self.assertEqual(publish.label, "Publish")
+        self.assertIsNone(publish.anchor)
 
     def test_four_main_tabs_drop_a_duplicate_state_and_keep_short_route(self):
         pages = ["FeedPage", "StudioPage", "ComposePage", "ProfilePage"]

@@ -687,10 +687,13 @@ def _feedback_for_plan(config, base, device, target, failure, analysis, executio
                     observed_source_refs=list(dict.fromkeys(source_refs))[:20],
                     observed_stable_refs=list(dict.fromkeys(stable_refs))[:20],
                     startup_blocker=startup_blocker or capture.Device.startup_blocker(failed_labels),
-                    failure_kind=(getattr(failure, "action", None) or {}).get(
-                        "failure", "demo_not_ready" if isinstance(failure, capture.DemoNotReady) else "page"),
+                    failure_kind=(getattr(failure, "action", None) or {}).get("failure", "page"),
                     observation_available=bool(observed.get("visible_labels") or failure_labels or source_refs
                                                or stable_refs or visible_sources or getattr(failure, "frame", None)))
+    if isinstance(failure, capture.DemoNotReady):
+        observed["failure_kind"] = "demo_not_ready"
+    elif getattr(failure, "unsettled", False):
+        observed["failure_kind"] = "capture_not_stable"
     observed["screen_state"] = capture.screen_state(failed_labels)[0]
     if isinstance(failure, capture.CapturePresentationError):
         observed["presentation_issue"] = failure.reason
@@ -1003,6 +1006,30 @@ def _analysis_matches(analysis, document_sha):
             and analysis.get("compiled_sha256") == _digest([analysis.get("recipe"), analysis.get("injection")]))
 
 
+def _pending_matches_execution(config, analysis, feedback, bundle):
+    """Keep repair attached to the execution that produced the pending evidence."""
+    contract = config.get("execution_contract") or {}
+    if (not feedback.get("execution_recipe") or not feedback.get("observation")
+            or feedback.get("applied_fingerprint") or not feedback.get("route_revision")
+            or feedback.get("fingerprint") != analysis["fingerprint"]
+            or feedback["route_revision"] != contract.get("route_revision")
+            or contract.get("executor_version") != CAPTURE_EXECUTOR_VERSION
+            or contract.get("commit") != config.get("commit")
+            or contract.get("plan_sha256") != _digest(feedback["execution_recipe"])
+            or contract.get("injection_sha256") != _digest(feedback.get("execution_injection"))):
+        return False
+    try:
+        _, meta, _ = _check_contract(config, bundle)
+        apk = bundle / "capture.apk"
+        return (meta.get("analysis_fingerprint") == analysis["fingerprint"]
+                and meta.get("commit") == config["commit"]
+                and meta.get("probe_signature") == PROBE_SIGNATURE
+                and meta.get("build_compatibility") == FLUTTER_BUILD_COMPATIBILITY
+                and not apk.is_symlink() and apk.is_file() and sha(apk) == meta["sha256"])
+    except (OSError, ValueError, KeyError):
+        return False
+
+
 def _prepare_fallback(config, base, analysis, recipe, injection, proof, report):
     from .analysis_evidence import SourceFiles
     from .planning import compile_capture_fallback, compose_capture_fallback, recipe_evidence_files
@@ -1224,8 +1251,11 @@ def _prepare(job):
                  analysis.get("compiled_sha256") if analysis else None],
             ).encode()).hexdigest()
             prior_contract = config.get("execution_contract") or {}
-            if (prior_contract.get("fallback") and pending.get("fingerprint") == analysis["fingerprint"]
-                    and pending.get("route_revision") == prior_contract["route_revision"]):
+            if (not verified_path and pending.get("route_revision") != route_revision
+                    and _pending_matches_execution(config, analysis, pending, bundle)):
+                # The next computed revision includes the already executed
+                # repair's compiled plan. Consume this failure against its
+                # actual execution before another revision is prepared.
                 route_revision = prior_contract["route_revision"]
             stale_repair = pending.get("execution_recipe") and pending.get("route_revision") != route_revision
             if stale_repair and verified_path:
@@ -1265,7 +1295,7 @@ def _prepare(job):
                         origin = "model:repair"
                 recipe_config = analysis["recipe"]
                 injection = analysis["injection"]
-        from .planning import bind_gallery_resources, bind_source_routes
+        from .planning import bind_gallery_resources, bind_source_routes, navigation_tab_labels
         bound_recipe = Recipe.model_validate(recipe_config)
         bind_gallery_resources(bound_recipe, injection)
         if config["mode"] == "source":
@@ -1276,7 +1306,9 @@ def _prepare(job):
                 from .analysis_evidence import SourceFiles
 
                 SourceFiles(config, route_evidence).index_evidence(files)
-            bind_source_routes(bound_recipe, route_evidence.get("navigation_evidence", {}))
+            navigation = route_evidence.get("navigation_evidence", {})
+            bind_source_routes(bound_recipe, navigation)
+            config["capture_tab_labels"] = navigation_tab_labels(navigation)
         if not reviewing and not guidance_id and origin != "model:repair" and repair_capture_route(config, bound_recipe):
             report("已按设备故障现场修正当前提交的截图路线", "analysis")
         from .startup import apply_supported_startup
@@ -1479,6 +1511,7 @@ def _capture_attempt(job, config, recipe, meta, media, analysis, patch, route_re
     if operation == "auto" and 4 <= len(current) == eligible:
         return mark(job_id, "review", f"已恢复 {len(current)} 张校验通过的截图，请审核", "review")
     device = Device(serial,meta)
+    device.capture_tab_labels = config.get("capture_tab_labels") or {}
     device.capture_emulator_permissions = (
         operation == "auto" and config.get("mode") == "source" and meta.get("probe") == 1
         and re.fullmatch(r"emulator-\d+", serial) is not None
@@ -1551,13 +1584,15 @@ def _capture_attempt(job, config, recipe, meta, media, analysis, patch, route_re
                     "visible_sources": sorted({label for label in exc.screen_labels if label.startswith("source:")})[:20],
                     "visible": sorted({label for label in exc.screen_labels if not label.startswith("source:") and not re.search(r"\d|[\ue000-\uf8ff]", label)})[:20],
             }
+            if exc.unsettled:
+                incident["unsettled"] = True
             signature = _digest([meta.get("sha256"), environment, revision, route_revision, incident])
             failure_path = base / "navigation-failure.json"
             prior = read(failure_path) if failure_path.is_file() else {}
             repeated = prior.get("signature") == signature and bool(
                 incident["visible"] or incident["visible_sources"] or incident["presentation_issue"]
             )
-            if (not isinstance(runtime, dict) and not repeated and not incident["presentation_issue"]
+            if (not hasattr(exc, "ocr_rows") and not isinstance(runtime, dict) and not repeated and not incident["presentation_issue"]
                     and exc.observed_foreground == meta["package"]):
                 try:
                     from .ocr import read_screen
@@ -1570,7 +1605,7 @@ def _capture_attempt(job, config, recipe, meta, media, analysis, patch, route_re
                     "at": now(), "package": meta["package"], "serial": serial, "target": target_id,
                     "action": action, "previous_action": previous,
                     "expected": list(exc.labels), "matched": list(exc.matched),
-                    "missing": list(exc.missing), "blocked_by": list(exc.blocked_by),
+                    "missing": list(exc.missing), "blocked_by": list(exc.blocked_by), "unsettled": exc.unsettled,
                     "candidate_count": exc.candidate_count,
                     "candidates": list(exc.candidates),
                     "presentation_issue": incident["presentation_issue"],
@@ -1597,6 +1632,8 @@ def _capture_attempt(job, config, recipe, meta, media, analysis, patch, route_re
             last = action or previous
             if isinstance(exc, capture.CapturePresentationError):
                 report(str(exc), "capture")
+            elif getattr(exc, "capture_failed", False):
+                report(f"截图验收未通过 · {exc}", "capture")
             elif last:
                 label = last["label"] or last["kind"]
                 if action and action.get("failure") == "selector_ambiguous":
@@ -1924,9 +1961,13 @@ def _capture_targets(job, config, base, recipe, device, apk, media, analysis, cu
             if shot.get("demo_unobserved"):
                 report(f"{target.title} · 页面已加载，控件树未提供演示标记，按可见内容继续采集 · "
                        + "、".join(shot["demo_unobserved"]), "capture")
+            if shot.get("ocr_verified_tab"):
+                report(f"{target.title} · 已在实拍图核验底栏标签「{shot['ocr_verified_tab']}」", "capture")
         except (capture.PageWaitError, PickerError) as exc:
             exc.target = target.id
             exc.previous_action = previous_action
+            if not restoring and not getattr(exc, "action", None):
+                exc.capture_failed = True
             raise
         shot["serial"] = serial
         shot["checkpoint"] = checkpoints[target.id]
@@ -1981,8 +2022,6 @@ def _capture_step(device, action, index, base=None, target=None):
             result_markers = []
         if isinstance(point, tuple):
             observed["tap_point"] = list(point)
-        if getattr(device, "ocr_fallback_used", False):
-            observed["ocr_fallback"] = True
         if action.expect and not skipped:
             failure = "import_unconfirmed" if action.kind == "pick_image" else "transition_unconfirmed"
             try:
@@ -2035,6 +2074,8 @@ def _capture_step(device, action, index, base=None, target=None):
                     else:
                         observed["retry_skipped"] = True
                         result_markers = action.skip_if
+        if not skipped and getattr(device, "ocr_fallback_used", False) is True:
+            observed["ocr_fallback"] = True
     except (capture.PageWaitError, PickerError) as exc:
         if failure == "selector_missing" and getattr(exc, "candidate_count", 0) > 1:
             failure = "selector_ambiguous"
