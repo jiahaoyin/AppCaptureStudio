@@ -332,4 +332,3 @@ class ExecutionBoundary(unittest.TestCase):
         (self.base / "store-assets.zip").write_bytes(b"broken")
         with self.assertRaisesRegex(ValueError, "素材包校验失败"):
             flow.deliver("job", self.names)
-

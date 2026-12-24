@@ -423,4 +423,3 @@ class HoldoutTests(TestCase):
             with self.assertRaises(ValueError):
                 record_delivery(root, base, "run-1", config)
             self.assertFalse((root / "capture-experience-v1.sqlite").exists())
-

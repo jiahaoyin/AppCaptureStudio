@@ -241,4 +241,3 @@ class WorkstationTests(unittest.TestCase):
         updated = next(job for job in server.state()["jobs"] if job["id"] == "older")
         self.assertEqual(updated["updated_at"], "2026-12-10T00:00:10+00:00")
         self.assertGreater(updated["event_seq"], jobs["older"]["event_seq"])
-
