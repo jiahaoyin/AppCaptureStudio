@@ -1,17 +1,190 @@
 import json
 import unittest
+from copy import deepcopy
 from unittest.mock import patch
 
 from studio.analysis_evidence import startup_controls
 from studio.models import Action, Recipe
 from studio.planning import (
     RouteContinuityError, TabCoverageError, bind_source_routes, navigation_evidence, validate_action_contract,
-    validate_plan, validate_repair_prefix, validate_repair_progress, validate_startup_controls, validate_tab_coverage,
+    normalize_duplicate_demo_markers, normalize_keyboard_transitions, normalize_tab_target_budget, validate_plan, validate_repair_prefix,
+    validate_repair_progress, validate_startup_controls, validate_tab_coverage,
 )
 from studio.source_patches import capture_source_patch, startup_wrapper
 
 
 class NavigationEvidenceTests(unittest.TestCase):
+    def test_tab_destination_is_corrected_from_paired_pages_and_labels(self):
+        body = "body: IndexedStack(index: active, children: pages)"
+        pages = "final pages = const [HomePage(), GalleryPage(), LogsPage(), ProfilePage()];"
+        generated = f"""
+        {pages}
+        final items = [TabData('Start', Icons.home), TabData('Gallery', Icons.image),
+                       TabData('Logs', Icons.history), TabData('Account', Icons.person)];
+        Widget build(BuildContext context) => Scaffold({body}, bottomNavigationBar: tabBar());
+        Widget tabBar() {{
+          return Row(children: List.generate(items.length, (index) {{
+            final item = items[index];
+            return GestureDetector(onTap: () => setState(() => active = index),
+                                   child: Text(item.caption));
+          }}));
+        }}
+        class TabData {{
+          const TabData(this.caption, this.icon);
+        }}
+        """
+        standard = f"""
+        {pages}
+        Widget build(BuildContext context) => Scaffold({body}, bottomNavigationBar: BottomNavigationBar(
+          currentIndex: active, onTap: (index) => setState(() => active = index),
+          items: [
+            BottomNavigationBarItem(icon: Icon(Icons.home), label: 'Start'),
+            BottomNavigationBarItem(icon: Icon(Icons.image), label: 'Gallery'),
+            BottomNavigationBarItem(icon: Icon(Icons.history), label: 'Logs'),
+            BottomNavigationBarItem(icon: Icon(Icons.person), label: 'Account'),
+          ],
+        ));
+        """
+        raw = {"profile": {"positioning": "Demo"}, "injection": {},
+               "recipe": {"targets": [
+                   {"id": "home", "title": "Home", "evidence": "lib/home.dart", "ready": ["Home screen", "New entry"]},
+                   {"id": "logs", "title": "Logs", "evidence": "lib/log.dart", "ready": ["Logs"],
+                    "steps": [{"kind": "tap", "label": "Logs", "before": ["Home screen"], "expect": ["Logs"]}]},
+                   {"id": "account", "title": "Account", "evidence": "lib/profile.dart", "ready": ["Account"],
+                    "steps": [{"kind": "tap", "label": "Account", "before": ["Logs"], "expect": ["Account"]}]},
+                   {"id": "editor", "title": "Editor", "evidence": "lib/editor.dart", "ready": ["Draft"],
+                    "steps": [
+                        {"kind": "tap", "label": "Gallery", "before": ["Account"], "expect": ["Home screen", "New entry"]},
+                        {"kind": "tap", "label": "New entry", "before": ["Home screen", "New entry"], "expect": ["Draft"]},
+                    ]},
+               ]}}
+        for shell in (generated, standard):
+            with self.subTest(shell=shell):
+                nav = {"lib/shell.dart": navigation_evidence(shell, []),
+                       "lib/home.dart": {"widgets": ["HomePage"]},
+                       "lib/log.dart": {"widgets": ["LogsPage"]},
+                       "lib/gallery.dart": {"widgets": ["GalleryPage"]},
+                       "lib/profile.dart": {"widgets": ["ProfilePage"]}}
+                self.assertEqual([(tab["label"], tab["page"]) for tab in nav["lib/shell.dart"]["main_tabs"]],
+                                 [("Start", "HomePage"), ("Gallery", "GalleryPage"),
+                                  ("Logs", "LogsPage"), ("Account", "ProfilePage")])
+                screens = {"lib/home.dart": ["Home screen", "New entry"], "lib/log.dart": ["Logs"],
+                           "lib/gallery.dart": ["Gallery view"], "lib/profile.dart": ["Account"],
+                           "lib/editor.dart": ["Draft"]}
+                proof = {"screens": screens, "navigation_evidence": nav, "assets": [], "preference_keys": []}
+                warnings = []
+                recipe, _, _ = validate_plan(raw, proof, "none", strict_source=True, warnings=warnings)
+                self.assertEqual(recipe.targets[-1].steps[0].label, "Start")
+                self.assertEqual(raw["recipe"]["targets"][-1]["steps"][0]["label"], "Gallery")
+                self.assertTrue(any(note["rule"] == "tab_destination" for note in warnings))
+
+                with_selector = deepcopy(raw)
+                with_selector["recipe"]["targets"][-1]["steps"][0]["stable_ref"] = "key:existing-control"
+                recipe, _, _ = validate_plan(with_selector, proof, "none", strict_source=True)
+                self.assertEqual(recipe.targets[-1].steps[0].label, "Gallery")
+                self.assertEqual(recipe.targets[-1].steps[0].stable_ref, "key:existing-control")
+
+                screens["lib/gallery.dart"] = ["Home screen", "New entry"]
+                recipe, _, _ = validate_plan(raw, proof, "none", strict_source=True)
+                self.assertEqual(recipe.targets[-1].steps[0].label, "Gallery")
+        for uncertain in (generated.replace("active = index", "active = index + 1"),
+                          generated.replace("Text(item.caption)", "Text(item.subtitle)")):
+            self.assertNotIn("main_tabs", navigation_evidence(uncertain, []))
+
+    def test_row_helper_indexed_stack_exposes_four_custom_tabs(self):
+        source = """
+        class Shell extends State<Shell> {
+          int selected = 0;
+          late final List<Widget> pages = [FeedPage(), StudioPage(), ComposePage(), ProfilePage()];
+          Widget build(BuildContext context) => Scaffold(
+            body: IndexedStack(index: selected, children: pages),
+            bottomNavigationBar: Row(children: [
+              _buildTab(0, FontAwesomeIcons.images),
+              _buildTab(1, FontAwesomeIcons.ribbon),
+              _buildTab(2, FontAwesomeIcons.plus),
+              _buildTab(3, FontAwesomeIcons.solidUser),
+            ]),
+          );
+          Widget _buildTab(int index, IconData icon) {
+            return GestureDetector(onTap: () => setState(() => selected = index), child: FaIcon(icon));
+          }
+        }
+        """
+        nav = navigation_evidence(source, [])
+        self.assertEqual([tab["page"] for tab in nav["main_tabs"]],
+                         ["FeedPage", "StudioPage", "ComposePage", "ProfilePage"])
+        self.assertEqual([(tab["line"], tab["index"]) for tab in nav["main_tabs"]],
+                         [(15, 0), (15, 1), (15, 2), (15, 3)])
+
+    def test_custom_tabs_bind_source_and_fixed_index(self):
+        nav = {"lib/shell.dart": {"main_tabs": [
+            {"page": page, "index": index, "line": 99, "column": 12, "bar": "_buildTab"}
+            for index, page in enumerate(("FeedPage", "StudioPage", "ComposePage", "ProfilePage"))
+        ]}}
+        recipe = Recipe(targets=[
+            {"id": "feed", "title": "Feed", "ready": ["widget:FeedPage"]},
+            {"id": "studio", "title": "Studio", "ready": ["widget:StudioPage"],
+             "steps": [{"kind": "tap", "label": "Studio", "expect": ["widget:StudioPage"]}]},
+            {"id": "compose", "title": "Compose", "ready": ["widget:ComposePage"],
+             "steps": [{"kind": "tap", "label": "Compose", "expect": ["widget:ComposePage"]}]},
+            {"id": "profile", "title": "Profile", "ready": ["widget:ProfilePage"],
+             "steps": [{"kind": "tap", "label": "Profile", "expect": ["widget:ProfilePage"]}]},
+        ])
+        bind_source_routes(recipe, nav)
+        self.assertEqual(recipe.targets[1].steps[0].model_dump()["match_index"], 2)
+        self.assertEqual(recipe.targets[3].steps[0].model_dump()["source_ref"], "source:lib/shell.dart:99:12")
+
+    def test_four_main_tabs_drop_a_duplicate_state_and_keep_short_route(self):
+        pages = ["FeedPage", "StudioPage", "ComposePage", "ProfilePage"]
+        navigation = {"lib/shell.dart": {"main_tabs": [
+            {"page": page, "index": i, "line": 10, "column": 3} for i, page in enumerate(pages)
+        ]}}
+        navigation.update({f"lib/{page.lower()}.dart": {"widgets": [page]} for page in pages})
+        recipe = Recipe(targets=[
+            {"id": "feed", "title": "Feed", "evidence": "lib/feedpage.dart", "ready": ["widget:FeedPage"]},
+            {"id": "studio", "title": "Studio", "evidence": "lib/studiopage.dart", "ready": ["widget:StudioPage"]},
+            {"id": "compose-empty", "title": "Compose", "evidence": "lib/composepage.dart",
+             "ready": ["widget:ComposePage"], "steps": [{"kind": "tap", "label": "Open", "expect": ["Compose"]}]},
+            {"id": "compose-filled", "title": "Compose filled", "evidence": "lib/composepage.dart",
+             "ready": ["widget:ComposePage"], "steps":[
+                 {"kind": "fill", "label": "Title", "value": "A"},
+                 {"kind": "tap", "label": "Save", "expect": ["Compose"]},
+             ]},
+            {"id": "profile", "title": "Profile", "evidence": "lib/profilepage.dart", "ready": ["widget:ProfilePage"]},
+        ])
+        warnings = []
+        self.assertTrue(normalize_tab_target_budget(recipe, {"navigation_evidence": navigation}, warnings=warnings))
+        self.assertEqual([target.id for target in recipe.targets], ["feed", "studio", "compose-empty", "profile"])
+        self.assertEqual(warnings[0]["dropped_targets"], ["compose-filled"])
+
+    def test_fill_followed_by_tap_gets_keyboard_guard(self):
+        recipe = Recipe(targets=[
+            {"id": "home", "title": "Home", "ready": ["Home"], "steps": [
+                {"kind": "fill", "label": "Tag", "value": "Velvet"},
+                {"kind": "tap", "label": "Create", "expect": ["Done"]},
+            ]},
+            {"id": "two", "title": "Two", "ready": ["Two"]},
+            {"id": "three", "title": "Three", "ready": ["Three"]},
+            {"id": "four", "title": "Four", "ready": ["Four"]},
+        ])
+        self.assertTrue(normalize_keyboard_transitions(recipe))
+        self.assertEqual([action.kind for action in recipe.targets[0].steps], ["fill", "hide_keyboard", "tap"])
+
+    def test_duplicate_dynamic_demo_marker_becomes_soft_readiness(self):
+        recipe = Recipe(entry_ready=["Kirva", "Evening Shawl on the Terrace"], targets=[
+            {"id": "feed", "title": "Feed", "ready": ["Kirva", "Evening Shawl on the Terrace"],
+             "demo_ready": ["Evening Shawl on the Terrace"]},
+            {"id": "two", "title": "Two", "ready": ["Two"]},
+            {"id": "three", "title": "Three", "ready": ["Three"]},
+            {"id": "four", "title": "Four", "ready": ["Four"]},
+        ])
+        warnings = []
+        self.assertTrue(normalize_duplicate_demo_markers(recipe, warnings=warnings))
+        self.assertEqual(recipe.entry_ready, ["Kirva"])
+        self.assertEqual(recipe.targets[0].ready, ["Kirva"])
+        self.assertEqual(recipe.targets[0].demo_ready, [])
+        self.assertEqual(warnings[0]["rule"], "dynamic_demo_marker")
+
     def test_dot_navigation_bloc_routes_require_distinct_main_tabs(self):
         shell = """
         const List<Widget> pages = <Widget>[feed_page(), prep_page(), plans_page(), profile_page()];

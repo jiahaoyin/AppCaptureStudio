@@ -1152,7 +1152,11 @@ def _prepare(job):
             verified_path = None if guidance_id else _verified_path(config)
             route_revision = hashlib.sha256(json.dumps(
                 [config["commit"], CAPTURE_EXECUTOR_VERSION, PROBE_SIGNATURE, FLUTTER_BUILD_COMPATIBILITY, patch.signature if patch else None,
-                 sha(verified_path) if verified_path else None, guidance_id, document_sha],
+                 sha(verified_path) if verified_path else None, guidance_id, document_sha,
+                 # A repaired recipe is a new route. Include its compiled plan
+                 # so a later failure can receive a fresh local repair instead
+                 # of being mistaken for the same route forever.
+                 analysis.get("compiled_sha256") if analysis else None],
             ).encode()).hexdigest()
             stale_repair = pending.get("execution_recipe") and pending.get("route_revision") != route_revision
             if stale_repair and verified_path:
@@ -1786,7 +1790,11 @@ def _capture_targets(job, config, base, recipe, device, apk, media, analysis, cu
                     device.wait_page(target.ready_labels)
                 continue
             shot = device.photograph(target, base/"raw",
-                                     comparison_files=[base/"raw"/s["file"] for s in current.values()])
+                                     comparison_files=[base/"raw"/s["file"] for s in current.values()],
+                                     comparison_shots=list(current.values()))
+            if shot.get("demo_unobserved"):
+                report(f"{target.title} · 页面已加载，控件树未提供演示标记，按可见内容继续采集 · "
+                       + "、".join(shot["demo_unobserved"]), "capture")
         except (capture.PageWaitError, PickerError) as exc:
             exc.target = target.id
             exc.previous_action = previous_action
@@ -1844,30 +1852,60 @@ def _capture_step(device, action, index, base=None, target=None):
             result_markers = []
         if isinstance(point, tuple):
             observed["tap_point"] = list(point)
+        if getattr(device, "ocr_fallback_used", False):
+            observed["ocr_fallback"] = True
         if action.expect and not skipped:
             failure = "import_unconfirmed" if action.kind == "pick_image" else "transition_unconfirmed"
             try:
                 device.wait_page(action.expect, timeout=6 if action.retry_on else 10)
             except capture.PageWaitError as failed:
-                if not action.retry_on or not all(marker in failed.screen_labels for marker in action.retry_on):
+                # A tap discovered while an editor had focus can still land in
+                # the IME dismissal transition on Android. If the source page
+                # is unchanged, retry once after the executor has re-resolved
+                # the control with the keyboard gone. This is limited to the
+                # keyboard-guard path, so ordinary writes and toggles are never
+                # repeated automatically.
+                if (action.kind in {"tap", "tap_if_present"}
+                        and device.keyboard_guard_intervened and action.before):
+                    try:
+                        device.wait_page(action.before, timeout=2)
+                    except capture.PageWaitError:
+                        pass
+                    else:
+                        failure = "transition_unconfirmed"
+                        retry_point = device.step(action)
+                        observed["keyboard_retry"] = True
+                        if isinstance(retry_point, tuple):
+                            observed["retry_tap_point"] = list(retry_point)
+                        try:
+                            device.wait_page(action.expect, timeout=10)
+                        except capture.PageWaitError:
+                            raise
+                        else:
+                            result_markers = action.expect
+                            failed = None
+                if failed is None:
+                    pass
+                elif not action.retry_on or not all(marker in failed.screen_labels for marker in action.retry_on):
                     raise
                 # Never repeat a write, toggle, picker or back operation just
                 # because a stale frame still contains one of its old labels.
-                if action.kind not in {"tap", "tap_if_present"} or not action.skip_if:
+                if failed is not None and (action.kind not in {"tap", "tap_if_present"} or not action.skip_if):
                     raise
-                try:
-                    device.wait_page(action.skip_if, timeout=2)
-                except capture.PageWaitError:
-                    failure = "wrong_source_page"
-                    device.wait_page(list(dict.fromkeys([*(action.before or ()), *action.retry_on])), timeout=3)
-                    failure = "transition_unconfirmed"
-                    point = device.step(action)
-                    if isinstance(point, tuple):
-                        observed["retry_tap_point"] = list(point)
-                    device.wait_page(action.expect, timeout=10)
-                else:
-                    observed["retry_skipped"] = True
-                    result_markers = action.skip_if
+                if failed is not None:
+                    try:
+                        device.wait_page(action.skip_if, timeout=2)
+                    except capture.PageWaitError:
+                        failure = "wrong_source_page"
+                        device.wait_page(list(dict.fromkeys([*(action.before or ()), *action.retry_on])), timeout=3)
+                        failure = "transition_unconfirmed"
+                        point = device.step(action)
+                        if isinstance(point, tuple):
+                            observed["retry_tap_point"] = list(point)
+                        device.wait_page(action.expect, timeout=10)
+                    else:
+                        observed["retry_skipped"] = True
+                        result_markers = action.skip_if
     except (capture.PageWaitError, PickerError) as exc:
         if failure == "selector_missing" and getattr(exc, "candidate_count", 0) > 1:
             failure = "selector_ambiguous"

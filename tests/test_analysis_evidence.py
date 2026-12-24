@@ -17,6 +17,15 @@ from studio.common import run, tool
 
 
 class AnalysisEvidenceTests(TestCase):
+    def test_device_repair_final_prompt_preserves_the_target_set(self):
+        messages = [{"role": "user", "content": "修复返回路线"}]
+        with patch.object(analysis_model.fusion, "owner_call", return_value={"result": {}}) as owner:
+            analysis_model.send("analyze", "fixture", messages, trace=Mock(), finalize_only=True,
+                                preserve_targets=True)
+        instruction = owner.call_args.args[0]["messages"][-1]["content"]
+        self.assertIn("保留当前执行配方的全部目标", instruction)
+        self.assertNotIn("替代证据不足的目标", instruction)
+
     def test_each_model_request_records_a_receipt_before_next_tool_request(self):
         source = Mock()
         source.call.return_value = {"path": "lib/main.dart", "text": "callback"}

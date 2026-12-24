@@ -151,6 +151,9 @@ class Device:
         self.capture_emulator_permissions = False
         self.report_permission = None
         self.permission_attempts = 0
+        self.keyboard_guard_intervened = False
+        self.ocr_fallback_used = False
+        self.soft_demo_missing = ()
 
     def run_as(self):
         return ("run-as", self.package)
@@ -516,6 +519,7 @@ class Device:
             if keyboard_guard and (not point or selected_count > 1 or any(row.get("inputFocus") for row in matches)):
                 before, keyboard_guard = keyboard_guard, None
                 if self.hide_keyboard():
+                    self.keyboard_guard_intervened = True
                     self.wait_page(before, timeout=8)
                     end = max(end, time.monotonic() + 4)
                     continue
@@ -575,6 +579,13 @@ class Device:
         next_focus_check = 0.0
         while time.monotonic() < end:
             observations = None
+            # Another job or a restored Android activity can steal the same
+            # emulator after an action has been sent. Stop immediately on a
+            # foreign foreground package instead of waiting for page markers
+            # that belong to the wrong application.
+            if getattr(self, "cmd", None) and getattr(self, "package", None) and time.monotonic() >= next_focus_check:
+                self.foreground()
+                next_focus_check = time.monotonic() + .6
             if getattr(self, "capture_emulator_permissions", False) and time.monotonic() >= next_focus_check:
                 foreground = self.foreground_package()
                 if foreground in PERMISSION_CONTROLLERS:
@@ -656,9 +667,31 @@ class Device:
             else:
                 stable_since = None
             time.sleep(.35)
+        if not rejected and not for_capture and not startup and best:
+            missing = tuple(label for label in labels if label not in best)
+            if self._ocr_can_complete_page(labels, best, missing, last_visible or visible):
+                self.ocr_fallback_used = True
+                return
         if rejected:
             raise PageWaitError(labels, labels, screenshot=True, blocked_by=rejected, screen_labels=last_visible or visible)
         raise PageWaitError(labels, best, screenshot=True, screen_labels=last_visible or visible)
+
+    def _ocr_can_complete_page(self, labels, matched, missing, visible):
+        """Use OCR as a secondary transition check when the probe omits plain text."""
+        if not missing or len(missing) > 2 or not any(label.startswith("widget:") for label in matched):
+            return False
+        if any(label.startswith(EXACT_MARKERS) for label in missing):
+            return False
+        if screen_state(visible)[0] != "page":
+            return False
+        try:
+            from .ocr import read_screen
+            image = self.adb("exec-out", "screencap", "-p", timeout=8)
+            rows = read_screen(image)
+        except (AttributeError, OSError, ValueError):
+            return False
+        texts = [label_text(row.get("text", "")) for row in rows if isinstance(row, dict)]
+        return all(any(page_marker_pattern(label).search(text) for text in texts) for label in missing)
 
     def page_snapshots(self, end, *, observations=None):
         if self.probe:
@@ -934,6 +967,8 @@ class Device:
         return receipt.get("token") == token and receipt.get("applied") is True
 
     def step(self, action):
+        self.keyboard_guard_intervened = False
+        self.ocr_fallback_used = False
         if action.kind=="pick_image":
             from .gallery import select
             if action.label not in self.gallery:raise ValueError("设备相册缺少本次素材："+action.label)
@@ -960,10 +995,14 @@ class Device:
         else:
             options = dict(editable=action.kind == "fill", match_index=action.match_index, within=action.within)
             selector = action.stable_ref or action.source_ref or action.label
-            if action.source_ref and not action.stable_ref and (action.within or action.kind == "tap"):
-                options["anchor"] = action.anchor or action.label
-                if action.anchor:
-                    options["require_anchor"] = True
+            if not action.stable_ref and action.anchor:
+                # An anchor is useful even when the model has no source_ref.
+                # This is the common-card case where a visible author or title
+                # disambiguates a repeated action label.
+                options["anchor"] = action.anchor
+                options["require_anchor"] = True
+            elif action.source_ref and not action.stable_ref and (action.within or action.kind == "tap"):
+                options["anchor"] = action.label
             if action.kind == "tap" and action.before and action.expect:
                 options["keyboard_guard"] = action.before
             if action.source_ref and not action.stable_ref:
@@ -994,16 +1033,34 @@ class Device:
         return tap_point
 
     def wait_target(self, target, *, for_capture=False, timeout=22):
+        self.soft_demo_missing = ()
         try:
             self.wait_page((*target.ready_labels, *target.demo_ready), excludes=target.ready_excludes,
                            for_capture=for_capture, timeout=timeout)
         except PageWaitError as exc:
             if (target.demo_ready and set(target.ready_labels) <= set(exc.matched)
                     and set(target.demo_ready).intersection(exc.missing) and not exc.blocked_by):
+                if self._page_has_visible_content(exc.screen_labels, target.ready_labels):
+                    self.soft_demo_missing = tuple(sorted(set(target.demo_ready).intersection(exc.missing)))
+                    return
                 raise DemoNotReady(target, exc) from exc
             raise
 
-    def photograph(self, target, folder, *, comparison_files=None):
+    @staticmethod
+    def _page_has_visible_content(labels, ready):
+        if screen_state(labels)[0] != "page":
+            return False
+        required = {label_text(marker) for marker in ready}
+        content = []
+        for value in labels:
+            normalized = label_text(value)
+            if (not normalized or normalized in required or value.startswith(EXACT_MARKERS)
+                    or LOADING_LABEL.fullmatch(value.strip()) or EMPTY_LABEL.fullmatch(value.strip())):
+                continue
+            content.append(normalized)
+        return len(set(content)) >= 3
+
+    def photograph(self, target, folder, *, comparison_files=None, comparison_shots=None):
         self.foreground()
         self.hide_keyboard()
         time.sleep(.55)
@@ -1038,11 +1095,19 @@ class Device:
                 continue
             with Image.open(other) as prev:
                 if sum(ImageStat.Stat(ImageChops.difference(thumb,thumbnail(prev))).mean)/3 < 3.5:
-                    raise CapturePresentationError(f"与候选图 {other.stem.split('_')[0]} 高度相似")
+                    prior = next((item for item in (comparison_shots or ())
+                                  if isinstance(item, dict) and item.get("file") == other.name), None)
+                    prior_markers = set(prior.get("ready_markers", ())) if isinstance(prior, dict) else set()
+                    current_markers = set((*target.ready_labels, *target.demo_ready))
+                    if not prior_markers or prior_markers == current_markers:
+                        raise CapturePresentationError(f"与候选图 {other.stem.split('_')[0]} 高度相似")
         filename = target.id + "_" + uuid.uuid4().hex[:8] + ".png"
         (folder / filename).write_bytes(data)
         result = dict(file=filename, target=target.id, title=target.title, evidence=target.evidence, device_verified=True,
-                      width=width,height=height,sha256=hashlib.sha256(data).hexdigest())
+                      width=width,height=height,sha256=hashlib.sha256(data).hexdigest(),
+                      ready_markers=list(dict.fromkeys((*target.ready_labels, *target.demo_ready))))
+        if self.soft_demo_missing:
+            result["demo_unobserved"] = list(self.soft_demo_missing)
         if target.demo_ready:
             result["demo_ready"] = target.demo_ready
         return result

@@ -172,7 +172,7 @@ def compact_context(messages, fixed_tail, tools, *, preserve_initial=False):
 
 def send(operation, model, messages, *, source=None, image=None, trace, fixed_tail=1,
          resume=None, checkpoint=None, finalize_only=False, on_delta=None, tool_round_limit=None,
-         check_cancelled=None, analysis_attempt=0, route_fingerprint=None):
+         check_cancelled=None, analysis_attempt=0, route_fingerprint=None, preserve_targets=False):
     from .agent import redact
 
     resume = resume or {}
@@ -216,8 +216,11 @@ def send(operation, model, messages, *, source=None, image=None, trace, fixed_ta
             output = "包含 profile、recipe 和 injection 的完整 JSON 对象" if operation == "analyze" else "完整答复正文"
             closing_instruction = (
                 f"取证阶段已结束。根据已有证据输出{output}，保留有效内容并修正指定问题。"
-                "只选择能从现有证据确认的路线；请用已证实且可达的目标替代证据不足的目标。"
             )
+            if preserve_targets:
+                closing_instruction += "保留当前执行配方的全部目标及其数量、顺序、ID、标题和源码依据，仅修订失败段及受影响的后续动作。"
+            else:
+                closing_instruction += "只选择能从现有证据确认的路线；请用已证实且可达的目标替代证据不足的目标。"
         if finalize and not final_prompt_added:
             final_prompt_added = True
             title = "正在依据已有证据收尾" if final_retry else "正在生成最终答复"

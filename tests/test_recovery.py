@@ -52,6 +52,19 @@ class ProductionRecoveryTests(unittest.TestCase):
         device.hide_keyboard.assert_called_once_with()
         device.wait_page.assert_called_once_with(["Home", "Search"], timeout=8)
 
+    def test_anchor_without_source_ref_is_used_for_repeated_card_labels(self):
+        device = Device.__new__(Device)
+        device.probe = True
+        device.foreground = Mock()
+        device.node = Mock(return_value=(100, 200))
+        device.adb = Mock()
+        with patch("studio.capture.time.sleep"):
+            device.step(Action(kind="tap", label="Nina", anchor="Defined curls after the big chop"))
+        device.node.assert_called_once_with(
+            "Nina", False, editable=False, match_index=None, within=None,
+            anchor="Defined curls after the big chop", require_anchor=True,
+        )
+
     def test_shared_container_alone_does_not_identify_the_child(self):
         source = "source:lib/main.dart:32:10"
         rows = [

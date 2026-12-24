@@ -5,9 +5,9 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from studio import build, recovery
-from studio.capture import Device, PageWaitError
+from studio.capture import DemoNotReady, Device, ForegroundLost, PageWaitError
 from studio.common import read, save
-from studio.models import Action
+from studio.models import Action, Target
 
 
 class CaptureRuntimeFixes(unittest.TestCase):
@@ -64,6 +64,50 @@ class CaptureRuntimeFixes(unittest.TestCase):
     def test_avd_recovery_timeout_is_retriable(self):
         category, _ = recovery.classify(ValueError("等待 Capture 启动或 ADB 恢复超时"), "device")
         self.assertEqual(category, "device")
+
+    def test_ocr_can_complete_plain_text_transition_marker(self):
+        d = Device.__new__(Device)
+        d.adb = Mock(return_value=b"png")
+        with patch("studio.ocr.read_screen", return_value=[{"text": "Me"}]):
+            self.assertTrue(d._ocr_can_complete_page(
+                ["widget:HomePage", "SunnyGuest", "Me"],
+                ["widget:HomePage", "SunnyGuest"],
+                ["Me"],
+                ["widget:HomePage", "SunnyGuest"],
+            ))
+
+    def test_populated_page_missing_demo_marker_is_soft_failure(self):
+        d = Device.__new__(Device)
+        d.wait_page = Mock(side_effect=PageWaitError(
+            ("Saved", "Morning Walk"), ("Saved",),
+            screen_labels=("Saved", "Entry one", "Entry two", "Entry three"),
+        ))
+        target = Target(
+            id="collection", title="Collection", ready="Saved", demo_ready=["Morning Walk"]
+        )
+        d.wait_target(target, for_capture=True)
+        self.assertEqual(d.soft_demo_missing, ("Morning Walk",))
+
+    def test_empty_page_missing_demo_marker_stays_hard_failure(self):
+        d = Device.__new__(Device)
+        d.wait_page = Mock(side_effect=PageWaitError(
+            ("Saved", "Morning Walk"), ("Saved",),
+            screen_labels=("Saved", "No items yet"),
+        ))
+        target = Target(
+            id="collection", title="Collection", ready="Saved", demo_ready=["Morning Walk"]
+        )
+        with self.assertRaises(DemoNotReady):
+            d.wait_target(target, for_capture=True)
+
+    def test_wait_page_stops_when_another_package_steals_the_foreground(self):
+        d = Device.__new__(Device)
+        d.cmd = ["adb", "-s", "emulator-5556"]
+        d.package = "com.nirel.android"
+        d.probe = False
+        d.foreground = Mock(side_effect=ForegroundLost(d.package, "com.nolvi_app.android"))
+        with self.assertRaises(ForegroundLost):
+            d.wait_page(["NIREL"])
 
 
 class LocalDependencySnapshotTests(unittest.TestCase):

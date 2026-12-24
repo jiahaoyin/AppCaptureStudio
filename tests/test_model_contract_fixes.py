@@ -287,6 +287,46 @@ class ModelInputTests(TestCase):
         self.assertEqual(revised["recipe"]["targets"][0], initial["recipe"]["targets"][0])
         self.assertEqual(revised["recipe"]["targets"][1]["steps"][0]["anchor"], "This instance")
 
+    def test_repair_ignores_one_appended_target_and_keeps_existing_checkpoints(self):
+        from studio import workflow
+
+        initial = self.run_plan()
+        candidate = deepcopy({key: initial[key] for key in ("profile", "recipe", "injection")})
+        targets = candidate["recipe"]["targets"]
+        targets[3]["steps"][0]["label"] = "Correct tab"
+        targets.append({"id": "extra", "title": "Optional page", "evidence": "lib/main.dart", "ready": "Extra"})
+        candidate["injection"]["reason"] = "The same built-in data, reworded."
+        self.responses = [candidate]
+        revised = self.run_plan("repair", reference_recipe=initial["recipe"], reference_commit="abc",
+                                reference_injection=initial["injection"], observations={
+                                    "verified_prefix": ["page-0", "page-1", "page-2"], "target": "page-3",
+                                    "failure_kind": "transition_unconfirmed",
+                                    "action": {"index": 1, "failure": "transition_unconfirmed"}})
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(revised["retry_counts"], {"response": 0, "format": 0})
+        self.assertEqual(revised["recipe"]["targets"][:3], initial["recipe"]["targets"][:3])
+        self.assertEqual(len(revised["recipe"]["targets"]), 4)
+        self.assertEqual(revised["recipe"]["targets"][3]["steps"][0]["label"], "Correct tab")
+        self.assertEqual(revised["injection"], initial["injection"])
+        self.assertTrue(any(note["rule"] == "repair_extra_target" for note in revised["validation_warnings"]))
+        keys = [
+            workflow._capture_keys(Recipe.model_validate(result["recipe"]), "same-apk", {}, [], "emulator",
+                                   {"injection_sha256": workflow._digest(result["injection"])})
+            for result in (initial, revised)
+        ]
+        for target in ("page-0", "page-1", "page-2"):
+            self.assertEqual(keys[0][target], keys[1][target])
+        self.assertNotEqual(keys[0]["page-3"], keys[1]["page-3"])
+
+    def test_initial_plan_accepts_five_distinct_targets(self):
+        raw = sample()
+        raw["recipe"]["targets"].append(
+            {"id": "page-4", "title": "Separate feature", "evidence": "lib/main.dart", "ready": "Result"}
+        )
+        self.responses = [raw]
+        result = self.run_plan()
+        self.assertEqual(len(result["recipe"]["targets"]), 5)
+
     def test_no_prior_injection_or_old_reference_from_different_commit(self):
         self.run_plan(reference_recipe=sample()["recipe"], reference_injection={"reason": "FOREIGN_TEXT"},
                       reference_commit="different")
