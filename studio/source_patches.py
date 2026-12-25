@@ -497,6 +497,25 @@ def _replace_source(config, path, edits, dart_define, generated_path="", generat
     return SourcePatch(path, original, updated, generated_path, generated_content, dart_define)
 
 
+def repair_obsolete_page_markers(config, recipe):
+    """Replace the obsolete nickname in the pinned Lorin recipe with fixed page content."""
+    if config.get("commit") != "71e88a7dc75b22be744129747776fbcf648829d1":
+        return False
+    page = "widget:lorpersonahubqvxtnscene"
+    fixed = ("My Setups", "Favorites")
+    changed = False
+    for target in recipe.targets:
+        if target.evidence != "lib/lorinscene/lorpersonahubqvxtnscene.dart" or set(target.ready_labels) != {page, "You"}:
+            continue
+        target.ready = [page, *fixed]
+        if target.steps:
+            step = target.steps[-1]
+            if step.kind == "tap" and step.label == "Me" and set(step.expect or ()) in ({"You"}, {page, "You"}):
+                step.expect = [page, *fixed]
+        changed = True
+    return changed
+
+
 def repair_capture_route(config, recipe):
     """Correct device-observed route defects for the matching source revision."""
     from .models import Action

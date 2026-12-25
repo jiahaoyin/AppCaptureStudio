@@ -1101,7 +1101,7 @@ def _prepare(job):
             with db() as c:
                 c.execute("UPDATE jobs SET config=? WHERE id=?", (json.dumps(config), job_id))
     patch = source_patch(config)
-    from .source_patches import BRUNCHCIRCLE_SHELL, ZENVO_RECORDER, VLTBX_SHELL, repair_capture_route
+    from .source_patches import BRUNCHCIRCLE_SHELL, ZENVO_RECORDER, VLTBX_SHELL, repair_capture_route, repair_obsolete_page_markers
     if patch and patch.path == VLTBX_SHELL:
         config["capture_overlay"] = patch
     config["startup_overlay_present"] = bool(patch and patch.path not in {BRUNCHCIRCLE_SHELL, ZENVO_RECORDER, VLTBX_SHELL})
@@ -1338,6 +1338,8 @@ def _prepare(job):
             normalize_root_tab_returns(bound_recipe, route_evidence, warnings=route_notes)
             for warning in route_notes:
                 report(warning["message"], "analysis")
+            if repair_obsolete_page_markers(config, bound_recipe):
+                report("已将个人中心旧昵称断言替换为源码中的固定入口", "analysis")
         recipe_config = bound_recipe.model_dump()
         # Check before expensive generation, not just at delivery. Manual changes
         # are accepted only through one explicit review revision.

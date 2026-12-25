@@ -2704,6 +2704,7 @@ def analyze(config,base,report):
         "同一个文件可能包含页面和多个列表项组件，不要因而换掉已选好的主 Tab。"
         "用 before 验证点击前同一视口，expect 验证点击结果，ready 验证可拍画面。优先用 widget:类名加独有正文。"
         "同一 IndexedStack 的底栏入口直接点目标 Tab。中央按钮写回该 index 时也是根 Tab，系统返回只用于确有上层页面的路由。"
+        "个人中心优先验收组件和页面内固定入口。不要用历史昵称、账号显示值或迁移兼容字段作为硬就绪条件。"
         "定位优先用已经证实的唯一 key/semantics 或原文。仅图标的 Tab 优先用 main_tabs 的 runtime_icon 加所在栏 within。"
         "底栏标签用于点击入口。截图 ready 优先使用实际页面组件及其内部显示的独有内容，不把导航壳的标签当作页面正文。"
         "只有源码图标时，优先从 indexed_controls 引用实际可点击父控件的 source_ref，也可自行读取源码核实。"

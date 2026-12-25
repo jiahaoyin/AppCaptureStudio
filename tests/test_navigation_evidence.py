@@ -10,10 +10,24 @@ from studio.planning import (
     navigation_tab_labels, normalize_duplicate_demo_markers, normalize_keyboard_transitions, normalize_root_tab_returns, normalize_tab_target_budget, validate_plan, validate_repair_prefix,
     validate_repair_progress, validate_startup_controls, validate_tab_coverage,
 )
-from studio.source_patches import capture_source_patch, startup_wrapper
+from studio.source_patches import capture_source_patch, repair_obsolete_page_markers, startup_wrapper
 
 
 class NavigationEvidenceTests(unittest.TestCase):
+    def test_lorin_profile_uses_static_entrances_instead_of_legacy_nickname(self):
+        page = "widget:lorpersonahubqvxtnscene"
+        plan = Recipe(targets=[
+            {"id": f"other-{i}", "title": "Other", "ready": "You"} for i in range(3)
+        ] + [{"id": "me", "title": "Me", "evidence": "lib/lorinscene/lorpersonahubqvxtnscene.dart",
+              "ready": [page, "You"], "steps": [{"kind": "tap", "label": "Me", "expect": ["You", page]}]}])
+        original = plan.model_copy(deep=True)
+        self.assertFalse(repair_obsolete_page_markers({"commit": "another"}, plan))
+        self.assertEqual(plan, original)
+        self.assertTrue(repair_obsolete_page_markers({"commit": "71e88a7dc75b22be744129747776fbcf648829d1"}, plan))
+        self.assertEqual(plan.targets[:3], original.targets[:3])
+        self.assertEqual(plan.targets[-1].ready_labels, (page, "My Setups", "Favorites"))
+        self.assertEqual(plan.targets[-1].steps[0].expect, list(plan.targets[-1].ready_labels))
+
     def test_root_compose_button_binds_to_stack_and_rewrites_only_root_return(self):
         shell = """
         class Shell extends State<AppShell> {
