@@ -68,6 +68,25 @@ class ExecutionBoundary(unittest.TestCase):
         self.recipe = Recipe.model_validate(self.config["recipe"])
         self.meta = read(self.base / "bundle/build_attestation.json")
 
+    def test_back_to_launcher_is_not_a_device_retry(self):
+        device = Mock()
+        device.wait_page.side_effect = [None, capture.ForegroundLost(
+            "com.example.app", "com.google.android.apps.nexuslauncher")]
+        action = Action(kind="back", before=["Compose"], expect=["Feed"])
+        with self.assertRaises(capture.BackLeftApp) as seen:
+            flow._capture_step(device, action, 1)
+        self.assertEqual(seen.exception.action["failure"], "back_left_app")
+        self.assertEqual(seen.exception.missing, ("Feed",))
+        self.assertNotIn(flow.recovery.classify(seen.exception, "capture")[0], flow.recovery.DELAYS)
+        device.step.assert_called_once_with(action)
+        device.reset_mock()
+        device.wait_page.side_effect = [None, None]
+        self.assertEqual(flow._capture_step(device, action, 1)["kind"], "back")
+        device.step.assert_called_once_with(action)
+        device.wait_page.side_effect = [capture.ForegroundLost("com.example.app", "com.google.android.apps.nexuslauncher")]
+        with self.assertRaises(capture.ForegroundLost):
+            flow._capture_step(device, action, 1)
+
     def test_confirmed_picture_failure_registers_one_fallback_and_seals_the_new_route(self):
         original = self.config["execution_contract"]
         original["fallback_options"] = {"view-3": "approved-route"}

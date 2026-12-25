@@ -1297,7 +1297,7 @@ def _prepare(job):
                         origin = "model:repair"
                 recipe_config = analysis["recipe"]
                 injection = analysis["injection"]
-        from .planning import bind_gallery_resources, bind_source_routes, navigation_tab_labels
+        from .planning import bind_gallery_resources, bind_source_routes, navigation_tab_labels, normalize_root_tab_returns
         bound_recipe = Recipe.model_validate(recipe_config)
         bind_gallery_resources(bound_recipe, injection)
         if config["mode"] == "source":
@@ -1333,6 +1333,11 @@ def _prepare(job):
                 if route_revision != previous.get("route_revision") or not previous.get("fallback"):
                     route_revision = _digest([route_revision, fallback])
                 origin = "model:fallback"
+        if route_evidence:
+            route_notes = []
+            normalize_root_tab_returns(bound_recipe, route_evidence, warnings=route_notes)
+            for warning in route_notes:
+                report(warning["message"], "analysis")
         recipe_config = bound_recipe.model_dump()
         # Check before expensive generation, not just at delivery. Manual changes
         # are accepted only through one explicit review revision.
@@ -1598,6 +1603,7 @@ def _capture_attempt(job, config, recipe, meta, media, analysis, patch, route_re
             prior = read(failure_path) if failure_path.is_file() else {}
             repeated = prior.get("signature") == signature and bool(
                 incident["visible"] or incident["visible_sources"] or incident["presentation_issue"]
+                or isinstance(exc, capture.BackLeftApp)
             )
             if (not hasattr(exc, "ocr_rows") and not isinstance(runtime, dict) and not repeated and not incident["presentation_issue"]
                     and exc.observed_foreground == meta["package"]):
@@ -1643,6 +1649,8 @@ def _capture_attempt(job, config, recipe, meta, media, analysis, patch, route_re
                 report(f"截图验收未通过 · {exc}", "capture")
             elif getattr(exc, "startup_failed", False) and not action:
                 report(f"启动页面验收未通过 · {exc}", "capture")
+            elif isinstance(exc, capture.BackLeftApp) and action:
+                report(f"第 {action['index']} 步 · {exc}；按路线错误处理", "capture")
             elif last:
                 label = last["label"] or last["kind"]
                 if action and action.get("failure") == "selector_ambiguous":
@@ -2127,6 +2135,11 @@ def _capture_step(device, action, index, base=None, target=None):
             failure = "import_unconfirmed" if action.kind == "pick_image" else "transition_unconfirmed"
             try:
                 device.wait_page(action.expect, timeout=6 if action.retry_on else 10)
+            except capture.ForegroundLost as lost:
+                if action.kind == "back" and lost.observed in capture.ANDROID_LAUNCHERS:
+                    failure = "back_left_app"
+                    raise capture.BackLeftApp(action.expect, lost.observed) from lost
+                raise
             except capture.PageWaitError as failed:
                 # A tap discovered while an editor had focus can still land in
                 # the IME dismissal transition on Android. If the source page

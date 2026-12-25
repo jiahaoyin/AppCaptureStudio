@@ -136,6 +136,13 @@ class ForegroundLost(ValueError):
         super().__init__(f"目标应用未取得前台 · {expected} · 当前 {observed or '无焦点窗口'}")
 
 
+class BackLeftApp(PageWaitError):
+    def __init__(self, expected, launcher):
+        super().__init__(expected)
+        self.args = (f"系统返回后进入桌面（{launcher}），未到达 {'、'.join(expected)}",)
+
+
+ANDROID_LAUNCHERS = {"com.android.launcher", "com.android.launcher3", "com.google.android.apps.nexuslauncher"}
 PERMISSION_CONTROLLERS = {"com.android.permissioncontroller", "com.google.android.permissioncontroller"}
 
 

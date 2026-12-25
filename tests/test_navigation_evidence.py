@@ -7,13 +7,73 @@ from studio.analysis_evidence import startup_controls
 from studio.models import Action, Recipe
 from studio.planning import (
     RouteContinuityError, TabCoverageError, bind_source_routes, navigation_evidence, validate_action_contract,
-    navigation_tab_labels, normalize_duplicate_demo_markers, normalize_keyboard_transitions, normalize_tab_target_budget, validate_plan, validate_repair_prefix,
+    navigation_tab_labels, normalize_duplicate_demo_markers, normalize_keyboard_transitions, normalize_root_tab_returns, normalize_tab_target_budget, validate_plan, validate_repair_prefix,
     validate_repair_progress, validate_startup_controls, validate_tab_coverage,
 )
 from studio.source_patches import capture_source_patch, startup_wrapper
 
 
 class NavigationEvidenceTests(unittest.TestCase):
+    def test_root_compose_button_binds_to_stack_and_rewrites_only_root_return(self):
+        shell = """
+        class Shell extends State<AppShell> {
+          final pages = [FeedPage(), ComposePage(), ProfilePage()];
+          Widget build(BuildContext context) => Scaffold(
+            body: IndexedStack(index: selected, children: pages),
+            bottomNavigationBar: bottomBar(),
+          );
+          Widget bottomBar() {
+            return Row(children: [
+              tab(0, FontAwesomeIcons.image, 'Feed'), plus(), tab(2, FontAwesomeIcons.user, 'Me'),
+            ]);
+          }
+          Widget tab(int index, IconData icon, String label) {
+            return GestureDetector(onTap: () { setState(() { selected = index; }); },
+              child: Column(children: [FaIcon(icon), Text(label)]));
+          }
+          Widget plus() {
+            return GestureDetector(onTap: () { setState(() { selected = 1; }); },
+              child: const FaIcon(FontAwesomeIcons.plus));
+          }
+        }
+        """
+        navigation = navigation_evidence(shell, [])
+        self.assertEqual([(tab["page"], tab["index"], tab["root_stack"]) for tab in navigation["main_tabs"]],
+                         [("FeedPage", 0, True), ("ComposePage", 1, True), ("ProfilePage", 2, True)])
+        self.assertNotIn("main_tabs", navigation_evidence(
+            shell.replace("setState(() { selected = 1; });", "Navigator.push(context, route);"), []))
+        paths = {name: f"lib/{name.lower()}.dart" for name in ("FeedPage", "DetailPage", "ComposePage", "ProfilePage")}
+        proof = {"navigation_evidence": {"lib/shell.dart": navigation, **{
+            path: {"widgets": [name]} for name, path in paths.items()
+        }}, "screens": {paths["ComposePage"]: ["Share", "Add More"]}}
+        plan = Recipe(targets=[
+            {"id": "feed", "title": "Feed", "evidence": paths["FeedPage"], "ready": "widget:FeedPage"},
+            {"id": "detail", "title": "Detail", "evidence": paths["DetailPage"], "ready": "widget:DetailPage"},
+            {"id": "compose", "title": "Compose", "evidence": paths["ComposePage"], "ready": ["Share", "Add More"],
+             "steps": [{"kind": "back", "before": "widget:DetailPage", "expect": "widget:FeedPage"},
+                       {"kind": "tap", "label": "icon:add", "expect": "widget:ComposePage"}]},
+            {"id": "me", "title": "Me", "evidence": paths["ProfilePage"], "ready": ["widget:ProfilePage", "You"],
+             "steps": [{"kind": "back", "before": ["Share", "Add More"], "expect": "widget:FeedPage"},
+                       {"kind": "tap", "label": "Me", "before": "widget:FeedPage", "expect": "You"}]},
+        ])
+        original = plan.model_copy(deep=True)
+        normalize_root_tab_returns(plan, proof, verified_prefix=["me"])
+        self.assertEqual(plan, original)
+        proof["navigation_evidence"][paths["ComposePage"]]["handles_back"] = True
+        normalize_root_tab_returns(plan, proof)
+        self.assertEqual(plan, original)
+        del proof["navigation_evidence"][paths["ComposePage"]]["handles_back"]
+        normalize_root_tab_returns(plan, proof)
+        self.assertEqual(plan.targets[:3], original.targets[:3])
+        self.assertEqual(len(plan.targets[3].steps), 1)
+        tap = plan.targets[3].steps[0]
+        self.assertEqual((tap.kind, tap.label, tap.anchor), ("tap", "Me", "Me"))
+        self.assertEqual(tap.before, ["Share", "Add More", "widget:ComposePage"])
+        self.assertEqual(tap.expect, ["You", "widget:ProfilePage"])
+        bind_source_routes(plan, proof["navigation_evidence"])
+        self.assertTrue(plan.targets[2].steps[1].source_ref.startswith("source:lib/shell.dart:"))
+        self.assertIsNone(plan.targets[2].steps[1].match_index)
+
     def test_tab_destination_is_corrected_from_paired_pages_and_labels(self):
         body = "body: IndexedStack(index: active, children: pages)"
         pages = "final pages = const [HomePage(), GalleryPage(), LogsPage(), ProfilePage()];"

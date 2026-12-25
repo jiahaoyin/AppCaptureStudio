@@ -264,7 +264,7 @@ def _indexed_main_tabs(source, code, pairs, containers, flutter_version):
     # no widget type to key on.  Recover that structure before giving up so
     # custom icon-only tabs receive the same source evidence as Material bars.
     if not tabs:
-        custom_tabs, custom_controls = _custom_indexed_tabs(source, code, pairs)
+        custom_tabs, custom_controls = _custom_indexed_tabs(source, code, pairs, containers)
         tabs.extend(custom_tabs)
         controls.extend(custom_controls)
     if not tabs:
@@ -292,7 +292,76 @@ def _named_tab_calls(source, code, pairs, helper, fields):
     return calls
 
 
-def _custom_indexed_tabs(source, code, pairs):
+def _bottom_row_children(code, pairs, containers, stack_offset):
+    """Find the direct Row entries belonging to this Scaffold's bottom bar."""
+    for left, right, name in containers:
+        if name != "Scaffold" or not left < stack_offset < right:
+            continue
+        start = code.index("(", left, right)
+        args = dict((field[1], (begin + field.end(), end))
+                    for begin, end in _direct_args(code, pairs, start)
+                    if (field := re.match(r"\s*(\w+)\s*:\s*", code[begin:end])))
+        if args.get("body", (None,))[0] != stack_offset or "bottomNavigationBar" not in args:
+            continue
+        begin, end = args["bottomNavigationBar"]
+        helper = re.fullmatch(rf"({_IDENTIFIER})\s*\(\s*\)\s*", code[begin:end])
+        if helper:
+            method = re.search(rf"\bWidget\s+{re.escape(helper[1])}\s*\(\s*\)\s*\{{", code)
+            if method is None or method.end() - 1 not in pairs:
+                continue
+            begin, end = method.end(), pairs[method.end() - 1]
+        rows = list(re.finditer(r"\bRow\s*\(", code[begin:end]))
+        if len(rows) != 1:
+            continue
+        for first, last in _direct_args(code, pairs, begin + rows[0].end() - 1):
+            field = re.match(r"\s*children\s*:\s*(?:const\s+)?(?:<Widget>\s*)?\[", code[first:last])
+            if field:
+                return [code[a:b].strip() for a, b in _direct_args(code, pairs, first + field.end()-1)
+                        if code[a:b].strip()]
+    return []
+
+
+def _pure_index_callback(code, pairs, detector_open, state, value):
+    for begin, end in _direct_args(code, pairs, detector_open):
+        field = re.match(r"\s*onTap\s*:", code[begin:end])
+        if not field:
+            continue
+        callback = re.sub(r"\s+", "", code[begin + field.end():end])
+        assignment = f"{state}={value}"
+        for update in (f"()=>{assignment}", f"(){{{assignment};}}"):
+            call = f"setState({update})"
+            if callback in (f"()=>{call}", f"(){{{call};}}"):
+                return True
+    return False
+
+
+def _standalone_indexed_tabs(code, pairs, bar_entries, state, missing, helper):
+    found = {}
+    for entry in bar_entries:
+        call = re.fullmatch(rf"({_IDENTIFIER})\s*\(\s*\)", entry)
+        if not call or call[1] == helper:
+            continue
+        method = re.search(rf"\bWidget\s+{re.escape(call[1])}\s*\(\s*\)\s*\{{", code)
+        if method is None or method.end() - 1 not in pairs:
+            continue
+        end = pairs[method.end() - 1]
+        detectors = list(re.finditer(r"\bGestureDetector\s*\(", code[method.end():end]))
+        if len(detectors) != 1:
+            continue
+        detector = detectors[0]
+        opening = method.end() + detector.end() - 1
+        child = code[opening:pairs.get(opening, opening)]
+        if not re.search(r"\b(?:FaIcon\s*\(\s*FontAwesomeIcons\.plus|Icon\s*\(\s*Icons\.add)\b", child):
+            continue
+        for index in missing:
+            if _pure_index_callback(code, pairs, opening, state, str(index)):
+                if index in found:
+                    return {}
+                found[index] = method.end() + detector.start()
+    return found
+
+
+def _custom_indexed_tabs(source, code, pairs, containers):
     """Index Row/helper navigation driven by the same IndexedStack state.
 
     This intentionally handles the narrow, source-verifiable pattern of an
@@ -336,7 +405,10 @@ def _custom_indexed_tabs(source, code, pairs):
             continue
         placeholders = {index for index, (begin, end) in enumerate(entries)
                         if re.fullmatch(r"\s*(?:const\s+)?SizedBox(?:\.shrink)?\s*\(\s*\)\s*", code[begin:end])}
-        stacks.append((index_expr.rsplit(".", 1)[-1], [item[1] for item in destinations], placeholders))
+        bar = _bottom_row_children(code, pairs, containers, match.start())
+        if re.search(r"\b(?:PopScope|WillPopScope|BackButtonListener)\s*\(", code):
+            bar = []
+        stacks.append((index_expr.rsplit(".", 1)[-1], [item[1] for item in destinations], placeholders, bar))
     if not stacks:
         return [], []
 
@@ -367,7 +439,7 @@ def _custom_indexed_tabs(source, code, pairs):
         body = code[match.start():end]
         signature = re.match(rf"\s*IconData\s+{_IDENTIFIER}\s*,\s*String\s+({_IDENTIFIER})\s*\)",
                              code[match.end():body_start])
-        for state_name, destinations, placeholders in stacks:
+        for state_name, destinations, placeholders, bar in stacks:
             parameter = named_fields[0] if named else match[2]
             if not re.search(
                 rf"\b{re.escape(state_name)}\s*=\s*{re.escape(parameter)}\b", body
@@ -390,13 +462,16 @@ def _custom_indexed_tabs(source, code, pairs):
             ):
                 continue
             if not named or renders_label:
+                root = bool(renders_label and _pure_index_callback(
+                    code, pairs, match.start() + detector.end() - 1, state_name, parameter)
+                    and any(re.match(rf"{re.escape(match[1])}\s*\(", entry) for entry in bar))
                 helpers.append((match[1], destinations, match.start() + detector.start(), renders_label,
-                                named_fields, placeholders))
+                                named_fields, placeholders, state_name, bar if root else []))
             break
     if not helpers:
         return [], []
 
-    for helper, destinations, detector_offset, renders_label, named_fields, placeholders in helpers:
+    for helper, destinations, detector_offset, renders_label, named_fields, placeholders, state, bar in helpers:
         expected = set(range(len(destinations)))
         if named_fields:
             calls = _named_tab_calls(source, code, pairs, helper, named_fields)
@@ -416,7 +491,15 @@ def _custom_indexed_tabs(source, code, pairs):
                     if literal and not SENSITIVE.search(literal[2]):
                         label = literal[2].strip()
                 calls.append((index, call[2], label))
-        if len(expected) < 2 or len(calls) != len(expected) or {item[0] for item in calls} != expected:
+        indices = {item[0] for item in calls}
+        if len(calls) < 2 or len(calls) != len(indices) or not indices <= expected:
+            continue
+        standalone = _standalone_indexed_tabs(code, pairs, bar, state, expected - indices, helper)
+        if (indices | standalone.keys()) != expected:
+            continue
+        bar_calls = [entry for entry in bar if re.match(rf"{re.escape(helper)}\s*\(", entry)]
+        root = bool(bar and len(bar_calls) == len(calls))
+        if standalone and not root:
             continue
         line = code.count("\n", 0, detector_offset) + 1
         column = detector_offset - code.rfind("\n", 0, detector_offset)
@@ -439,6 +522,8 @@ def _custom_indexed_tabs(source, code, pairs):
                 tab["shared_builder"] = True
                 if named_fields:
                     tab["named_builder"] = True
+                if root:
+                    tab["root_stack"] = True
             tabs.append(tab)
             controls.append({
                 "widget": "GestureDetector",
@@ -449,6 +534,14 @@ def _custom_indexed_tabs(source, code, pairs):
                 "source_icon": "icon:fa_" + icon_name.split(".")[-1],
                 "containers": [helper],
             })
+        for index, offset in standalone.items():
+            line = code.count("\n", 0, offset) + 1
+            column = offset - code.rfind("\n", 0, offset)
+            tabs.append({"bar": helper, "index": index, "page": destinations[index], "icon": "add",
+                         "line": line, "column": column, "root_stack": True, "direct_selector": True})
+            controls.append({"widget": "GestureDetector", "tab": destinations[index], "line": line, "column": column,
+                             "onTap": "setState", "source_icon": "icon:add", "containers": [helper]})
+        tabs.sort(key=lambda tab: tab["index"])
         return tabs, controls
     return [], []
 
@@ -714,8 +807,9 @@ def navigation_evidence(source, labels, *, flutter_version=DEFAULT_FLUTTER_VERSI
             control["opens"] = sorted(destinations)
             if guards:
                 control["conditions"] = sorted(guards)
+    handles_back = bool(re.search(r"\b(?:PopScope|WillPopScope|BackButtonListener)\s*\(", code))
     return {key:value for key, value in (("controls", controls), ("handlers", handlers), ("widgets", widgets[:24]),
-                                         ("main_tabs", main_tabs)) if value}
+                                         ("main_tabs", main_tabs), ("handles_back", handles_back)) if value}
 
 
 def source_entries(config):
@@ -1446,6 +1540,7 @@ def validate_plan(raw, proof, storage, *, verified_prefix=(), warnings=None, str
     # that static evidence already identifies.
     if strict_source:
         normalize_indexed_tab_actions(recipe, proof, verified_prefix=verified_prefix, warnings=warnings)
+        normalize_root_tab_returns(recipe, proof, verified_prefix=verified_prefix, warnings=warnings)
     bind_source_routes(recipe, nav)
     if strict_source and not verified_prefix:
         _drop_redundant_startup_taps(recipe, warnings)
@@ -1668,6 +1763,76 @@ def normalize_indexed_tab_actions(recipe, proof, *, verified_prefix, warnings):
             action.label = tab["label"]
 
 
+def normalize_root_tab_returns(recipe, proof, *, verified_prefix=(), warnings=None):
+    """Replace a proved root-tab to root-tab Back with the matching tab tap."""
+    navigation = proof.get("navigation_evidence", {})
+    groups = [
+        (path, {tab["page"]: tab for tab in data.get("main_tabs", ()) if tab.get("root_stack")})
+        for path, data in navigation.items()
+    ]
+    for previous, target in zip(recipe.targets, recipe.targets[1:]):
+        if (target.id in verified_prefix or not target.steps or previous.skip_steps_if_ready
+                or previous.ready_excludes):
+            continue
+        back = target.steps[0]
+        if back.kind != "back" or not back.before or not back.expect or back.skip_if:
+            continue
+        if not set(back.before) <= set(previous.ready_labels):
+            continue
+        previous_route = navigation.get(previous.evidence, {})
+        if previous_route.get("handles_back"):
+            continue
+        previous_widgets = set(previous_route.get("widgets", ()))
+        target_widgets = set(navigation.get(target.evidence, {}).get("widgets", ()))
+        scopes = {marker[7:] for marker in previous.ready_labels if marker.startswith("widget:")}
+        declared = {marker[7:] for marker in target.ready_labels if marker.startswith("widget:")}
+        matches = []
+        for path, tabs in groups:
+            sources = (scopes or previous_widgets) & tabs.keys() & previous_widgets
+            destinations = (declared or target_widgets) & tabs.keys() & target_widgets
+            if len(sources) != 1 or len(destinations) != 1 or sources == destinations:
+                continue
+            source, = sources
+            destination, = destinations
+            if (scopes and scopes != {source}) or (declared and declared != {destination}):
+                continue
+            # If the capture itself was reached via a push to a different widget,
+            # its file or ready assertions cannot serve as proof of the root tab.
+            known = set(proof.get("screens", {}).get(previous.evidence, ()))
+            if not scopes and len(known.intersection(back.before)) < 2:
+                continue
+            tab = tabs[destination]
+            reference = f"source:{path}:{tab['line']}:{tab['column']}"
+            label = tab.get("label", "+")
+            following = target.steps[1] if len(target.steps) > 1 else None
+            if following:
+                if (following.kind != "tap" or not following.expect or not following.before
+                        or not set(following.before) <= set(back.expect) or following.skip_if
+                        or any((following.stable_ref, following.within, following.match_index, following.reveal, following.retry_on))
+                        or following.label.casefold() != label.casefold()
+                        or following.source_ref not in (None, reference)
+                        or following.anchor not in (None, tab.get("label"))):
+                    continue
+                expect = following.expect
+            else:
+                expect = back.expect
+                required = set(target.ready_labels)
+                if not set(expect) <= required or not required.intersection(expect):
+                    continue
+            before = list(dict.fromkeys([*back.before, "widget:" + source]))
+            expect = list(dict.fromkeys([*expect, "widget:" + destination]))
+            if len(before) > 8 or len(expect) > 8:
+                continue
+            matches.append((Action(kind="tap", label=label, source_ref=reference, anchor=tab.get("label"),
+                                   before=before, expect=expect), 2 if following else 1))
+        if len(matches) == 1:
+            (tap, used), = matches
+            target.steps = [tap, *target.steps[used:]]
+            if warnings is not None:
+                validation_note(warnings, "root_tab_return",
+                                f"「{target.title}」直接点击底栏「{tap.label}」，省略会退出根页面的系统返回")
+
+
 def _drop_redundant_startup_taps(recipe, warnings):
     from .capture import Device
 
@@ -1814,6 +1979,9 @@ def _bind_source_indexed_tab(action, navigation):
         for tab in evidence.get("main_tabs", ()):
             if tab.get("runtime_icon") or not tab.get("line") or destinations and tab["page"] not in destinations:
                 continue
+            if tab.get("direct_selector") and (not destinations or action.within
+                                               or action.label not in ("+", "icon:add", "icon:plus", "icon:fa_plus")):
+                continue
             if tab.get("shared_builder") and (action.within or action.label.casefold() not in (
                     tab["label"].casefold(), f"icon:{tab.get('icon', '')}".casefold())):
                 continue
@@ -1823,6 +1991,9 @@ def _bind_source_indexed_tab(action, navigation):
     if len(candidates) != 1:
         return False
     path, tab = candidates[0]
+    if tab.get("direct_selector"):
+        action.source_ref = f"source:{path}:{tab['line']}:{tab['column']}"
+        return True
     if tab.get("shared_builder"):
         # A shared builder may have a separate button between tabs. Anchor on
         # its rendered label instead of relying on positional tab indices.
@@ -2434,6 +2605,7 @@ def analyze(config,base,report):
             "实际采集失败。根据失败的步骤和设备显示的控件核查源码回调。"
             "selector_missing 表示控件未定位，操作未发出。transition_unconfirmed 表示操作已执行，"
             "但设备未出现预期页面。分别核对真实控件名和动作实际触发的路由。"
+            "back_left_app 表示系统返回后已进入桌面。核对上一页是否为根 Tab，改用源码证实的目标 Tab 入口。"
             "selector_ambiguous 表示画面同时有多处匹配。共享构建方法可能让不同按钮使用同一源码行。"
             "先核对各调用点的参数与 candidates[].instance_labels。共用同一 source_ref 时，使用同一实例内的实际标题、图标作为 anchor，"
             "或换成已验证的独立选择器。只有源码与现场都证明顺序稳定时才用 match_index，"
@@ -2531,6 +2703,7 @@ def analyze(config,base,report):
         "目标对应主 Tab 时，ready 使用该页真实的 widget:类名并保留独有正文。"
         "同一个文件可能包含页面和多个列表项组件，不要因而换掉已选好的主 Tab。"
         "用 before 验证点击前同一视口，expect 验证点击结果，ready 验证可拍画面。优先用 widget:类名加独有正文。"
+        "同一 IndexedStack 的底栏入口直接点目标 Tab。中央按钮写回该 index 时也是根 Tab，系统返回只用于确有上层页面的路由。"
         "定位优先用已经证实的唯一 key/semantics 或原文。仅图标的 Tab 优先用 main_tabs 的 runtime_icon 加所在栏 within。"
         "底栏标签用于点击入口。截图 ready 优先使用实际页面组件及其内部显示的独有内容，不把导航壳的标签当作页面正文。"
         "只有源码图标时，优先从 indexed_controls 引用实际可点击父控件的 source_ref，也可自行读取源码核实。"
