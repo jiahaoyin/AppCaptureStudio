@@ -12,7 +12,6 @@ const names = {
   overview: "工作台",
   fusion: "平台生产",
   projects: "应用与任务",
-  agent: "应用对话",
   assets: "交付中心",
   env: "设备与配置",
 };
@@ -38,7 +37,6 @@ const lines = {
   fusion: "M3 5h8v6H3z M13 13h8v6h-8z M7 11v5h6 M17 13V8h-6",
   projects: "M3 7V5h6l2 2h10v13H3z",
   jobs: "M8 6h13 M8 12h13 M8 18h13 M3 6h1 M3 12h1 M3 18h1",
-  agent: "M4 5h16v12H9l-5 4V5z M8 9h8 M8 13h6",
   assets: "M3 8l9-5 9 5v10l-9 4-9-4z M3 8l9 4 9-4 M12 12v10",
   env: "M6 2h12v20H6z M10 18h4",
   capture:
@@ -104,7 +102,10 @@ let stateRead = null;
 let environmentRead = null;
 let environmentLoaded = false;
 const publishing = new Set();
-const route = () => location.hash.slice(1) || "overview";
+const route = () => {
+  const page = location.hash.slice(1) || "overview";
+  return page.split("/")[0] === "agent" ? "projects" : page;
+};
 const nav = () => {
   const section = route().split("/")[0];
   return section === "jobs" ? "projects" : section;
@@ -362,7 +363,7 @@ function updateDevicePlan() {
   const resume = form.id === "resume-form";
   const requireDevice = resume && form.querySelector("#serial").required;
   if (!resume) {
-    const prefix = form.id === "binding-form" ? "分析并" : "排队";
+    const prefix = form.id === "binding-form" ? "自动" : "排队";
     cta.textContent = prefix + (devices.length ? "采集截图" : "准备截图包");
   }
   const status = form.querySelector(".device-plan") || document.createElement("p");
@@ -395,7 +396,7 @@ function jobRow(j) {
 }
 function projectRow(p, job, activity) {
   const meta = [
-    p.fusion_id ? "平台模型" : p.mode === "apk" ? "APK" : "Flutter",
+    p.fusion_id ? "自动选页" : p.mode === "apk" ? "APK" : "Flutter",
     p.source,
   ]
     .filter(Boolean)
@@ -420,10 +421,10 @@ function projectContext(p, job) {
       "构建环境",
       p.sdk || (p.mode === "source" ? "Flutter 自动检测" : "已有 APK"),
     ],
-    ["配置来源", p.fusion_id ? "白包应用 · 平台模型" : "本地项目"],
+    ["配置来源", p.fusion_id ? "白包应用 · 自动选页" : "本地项目"],
     [
       "配方",
-      p.recipe ? `${p.recipe.targets.length} 个功能页面` : "平台模型生成",
+      p.recipe ? `${p.recipe.targets.length} 个功能页面` : "自动选择 4～8 个候选场景",
     ],
     ["指定设备", job?.serial || "构建后选择"],
   ];
@@ -432,7 +433,7 @@ function projectContext(p, job) {
     values.push(["平台上线包名", job.platform.package_name]);
   if (job?.commit) values.push(["任务源码提交", job.commit]);
   return `<section class="card project-context"><div class="section-head"><h2>应用配置</h2><div class="actions">
-    ${p.fusion_id ? actionLink("#agent/" + p.id, "应用对话") : ""}${button(configAction, "编辑配置")}${button("launch:" + p.id, "新建任务", job ? "" : "primary")}</div></div>
+    ${button(configAction, "编辑配置")}${button("launch:" + p.id, "新建任务", job ? "" : "primary")}</div></div>
     <dl class="project-fields">${values.map(([label, value]) => `<div><dt>${label}</dt><dd>${esc(value || "—")}</dd></div>`).join("")}</dl>
     <details ${jobs.length < 2 ? "" : 'class="project-history"'}><summary>任务历史 · ${jobs.length} 次</summary>
     ${jobs.map((j) => `<div class="row"><div class="grow"><a class="record-link" href="#jobs/${esc(j.id)}"${j.id === job?.id ? ' aria-current="page"' : ""}>${esc(jobTime(j.created))}</a><small>${esc(j.id)} · ${esc(j.note)}</small></div>${tag(j.state)}${j.id === job?.id ? "" : cancelButton(j)}</div>`).join("") || empty("这个应用还没有生产任务")}</details></section>`;
@@ -456,14 +457,17 @@ function progressPanel(j) {
   const { recovery, feishu } = j;
   const message = j.note || current?.message || recovery?.message || "";
   const diagnosis = recovery && ["failed", "attention", "waiting"].includes(j.state)
-    ? [stageName(recovery?.stage || current?.stage), recovery?.category,
+    ? recovery.category === "quota" ? "等待模型额度恢复 · 已保存进度" :
+      [stageName(recovery?.stage || current?.stage), recovery?.category,
        recovery?.limit ? `自动重试 ${recovery.attempt} / ${recovery.limit}` : ""].filter(Boolean).join(" · ")
     : "";
   const startupIssue = ["attention", "failed"].includes(j.state) && j.startup_issue &&
     !message?.includes(j.startup_issue) ? j.startup_issue : null;
   const retry =
     j.state === "waiting" && recovery?.retry_at
-      ? `<div class="actions recovery-actions"><small>最早 ${esc(jobTime(recovery.retry_at))} 继续</small>${button("op:auto", "立即重试")}</div>`
+      ? recovery.category === "quota"
+        ? `<div class="actions recovery-actions"><small>计划于 ${esc(jobTime(recovery.retry_at))} 自动续跑，其他任务可继续执行。</small></div>`
+        : `<div class="actions recovery-actions"><small>最早 ${esc(jobTime(recovery.retry_at))} 继续</small>${button("op:auto", "立即重试")}</div>`
       : "";
   const retryable = ["failed", "cancelled", "attention"].includes(j.state);
   const missing = j.state === "attention" && j.built && j.serial && j.device ? reviewState(j).missing : [];
@@ -694,14 +698,20 @@ function reviewState(job) {
   const current = job.shots.filter((shot) => ids.includes(shot.target));
   const missing = targets.filter((target) => !current.some((shot) => shot.target === target.id));
   const chosen = current.filter((shot) => selected.has(shot.file));
-  const hashes = current.map((shot) => shot.sha256).filter(Boolean);
+  const policy = job.scene_policy;
+  const hashes = (policy ? chosen : current).map((shot) => shot.sha256).filter(Boolean);
   const picked = new Map(chosen.map((shot) => [shot.target, shot.file]));
-  const files = ids.map((id) => picked.get(id));
+  const ordered = [...new Set([...(job.recommended || []), ...ids.map((id) => picked.get(id))])];
+  const files = ordered.filter((name) => chosen.some((shot) => shot.file === name));
   const reviewable = ["review", "attention"].includes(job.state);
   let reason = "";
-  if (![4, 5].includes(ids.length) || new Set(ids).size !== ids.length)
+  if (policy && policy.core.length && !policy.core.some((id) => picked.has(id)))
+    reason = "至少选择一张核心功能图。";
+  else if (policy && (chosen.length < policy.min || chosen.length > policy.max))
+    reason = chosen.length < policy.min ? `还需 ${policy.min - chosen.length} 张不同画面。` : "最多选择 5 张，请取消部分勾选。";
+  else if (!policy && (![4, 5].includes(ids.length) || new Set(ids).size !== ids.length))
     reason = "截图计划需有 4～5 个不同目标，请先核对计划。";
-  else if (missing.length)
+  else if (!policy && missing.length)
     reason = "待补拍：" + missing.map((t) => t.title).join("、");
   else if (new Set(hashes).size !== hashes.length)
     reason = "不同目标出现相同截图，请核对页面并补拍重复项。";
@@ -709,11 +719,12 @@ function reviewState(job) {
     reason = "本批未通过归档校验，请检查生产进度和截图计划。";
   else if (picked.size !== chosen.length || new Set(chosen.map((shot) => shot.file)).size !== chosen.length)
     reason = "同一目标只能选一张，不同目标不能共用一张图。";
-  else if (picked.size !== targets.length)
+  else if (!policy && picked.size !== targets.length)
     reason = "请核对并勾选：" + targets.filter((t) => !picked.has(t.id)).map((t) => t.title).join("、");
   return { targets, current, missing, reviewable, files,
     canDeliver: reviewable && !reason,
-    status: `已选 ${picked.size} / ${ids.length} · ${reason || "已选齐，请确认每张图的页面和内容正确。"}` };
+    status: policy ? `已选 ${picked.size} 张 · ${reason || "请确认画面与功能，归档后不可覆盖。"}`
+      : `已选 ${picked.size} / ${ids.length} · ${reason || "已选齐，请确认每张图的页面和内容正确。"}` };
 }
 
 function updateReviewSelection() {
@@ -765,16 +776,33 @@ function reviewPanel(job) {
   const previous = (job.previous_shots || []).map((shot) =>
     `<div class="shot">${previewThumbnail(path(job.id, shot.file), shot.title)}<small>${esc(shot.title)}</small></div>`).join("");
   if (!rejected && !current.length && !previous && !reviewable) return "";
-  const gallery = targets.map((target, i) => {
+  const scene = job.scene_policy;
+  const sorted = scene ? [...targets].sort((a, b) => {
+    const order = (t) => {
+      const file = current.find((s) => s.target === t.id)?.file;
+      const index = job.recommended.indexOf(file);
+      return index >= 0 ? index : file ? 10 : 20;
+    };
+    return order(a) - order(b);
+  }) : targets;
+  const gallery = sorted.map((target, i) => {
+    const core = scene?.core.includes(target.id);
+    const badge = core ? '<span class="scene-badge">核心功能</span>' : "";
     const shots = current.filter((shot) => shot.target === target.id);
     const retake = canSingle ? `<button type="button" class="link" data-act="op:retake:${esc(target.id)}" aria-label="只补拍 ${esc(target.title)}">只补拍此页</button>` : "";
     if (!shots.length) {
       if (!reviewable) return "";
+      if (scene) {
+        const message = job.scene_failures?.[target.id] || "暂未采集";
+        return `<div class="shot missing-shot scene-spare"><strong>${esc(target.title)}</strong>${badge}
+          <small>${esc(message)}</small>${retake}</div>`;
+      }
       return `<div class="shot missing-shot"><div class="missing-preview"><span>第 ${i + 1} 页</span><strong>待补拍</strong></div>
         <strong>${esc(target.title)}</strong><small class="mono">${esc(target.id)}</small>${retake}</div>`;
     }
     return shots.map((shot) => `<div class="shot">${previewThumbnail(path(job.id, shot.file) + "?v=" + encodeURIComponent(shot.sha256 || ""), target.title, reviewable ? shot.file : "")}
       ${reviewable ? `<label class="check"><input type="checkbox" name="shot" value="${esc(shot.file)}"${selected.has(shot.file) ? " checked" : ""}>${esc(target.title)}</label>` : `<strong>${esc(target.title)}</strong>`}
+      ${badge}${scene && job.recommended.includes(shot.file) ? '<span class="scene-badge">推荐</span>' : ""}
       <small>${esc(shot.width)} × ${esc(shot.height)}</small>${retake}</div>`).join("");
   }).join("");
   const otherActions = [
@@ -785,7 +813,8 @@ function reviewPanel(job) {
   ].filter(Boolean).join("");
   return `<section class="card section-gap review-panel"><div class="section-head">
     <h2>${reviewable ? "截图审核" : "本批截图"}</h2>
-    <span>当前覆盖 ${targets.length - missing.length} / ${targets.length} 页</span></div>
+    <span>${scene ? `${current.length} 张可选 · 交付 4～5 张` : `当前覆盖 ${targets.length - missing.length} / ${targets.length} 页`}</span></div>
+    ${scene && reviewable ? `<p class="hint">${scene.core.length ? "至少选一张核心功能图。" : ""}推荐图已勾选，点击预览可调整。${missing.length ? "备用页可单独补拍。" : ""}</p>` : ""}
     ${gallery ? `<div class="gallery review-gallery">${gallery}</div>` : empty(rejected ? "本批截图已打回，可以调整计划或按原计划重拍。" : "当前尚无可用截图。")}
     ${job.screenshot_review?.note ? `<p class="hint section-gap">审核意见 · ${esc(job.screenshot_review.note)}</p>` : ""}
     ${reviewable ? `<div class="review-confirm">
@@ -797,10 +826,12 @@ function reviewPanel(job) {
 }
 
 function jobPage(j, project) {
-  const sameJob = detail?.id === j.id && ["attention", "review"].includes(j.state);
+  const reviewing = ["attention", "review"].includes(j.state);
+  const sameJob = detail?.id === j.id && reviewing && ["attention", "review"].includes(detail.state);
   const identity = (shot) => JSON.stringify([shot.file, shot.target, shot.sha256, shot.checkpoint, shot.review_revision]);
   const prior = new Set(sameJob ? detail.shots.filter((s) => selected.has(s.file)).map(identity) : []);
   selected = new Set(j.shots.filter((s) => prior.has(identity(s))).map((s) => s.file));
+  if (!sameJob && reviewing && j.scene_policy) selected = new Set(j.recommended || []);
   detail = j;
   const busy = activeJob(j),
     done = j.state === "delivered";
@@ -814,14 +845,15 @@ function jobPage(j, project) {
   ${archiveStatus(j)}
   <div id="live-progress" class="section-gap">${progressPanel(j)}</div>
   ${reviewPanel(j)}
-  <div class="split section-gap"><section class="card"><h2>截图计划</h2><p class="hint">${esc(j.summary)}</p>
+  <details class="section-gap" id="capture-details" ${j.scene_policy ? "" : "open"}><summary>截图计划与任务文件</summary>
+  <div class="split section-gap"><section class="card"><h2>${j.scene_policy ? "候选场景" : "截图计划"}</h2><p class="hint">${esc(j.summary)}</p>
   ${j.targets.map((t) => `<div class="row"><div class="grow"><strong>${esc(t.title)}</strong><small>${esc(t.evidence || "人工指定目标")}</small></div></div>`).join("")}
   ${!done && !busy && j.state !== "rejected" && j.built ? `<div class="actions">${button("op:install", "只安装并启动应用")}</div>` : ""}</section>
  <section class="card"><h2>任务文件</h2><p class="hint">任务目录</p><div class="path">${esc(j.path)}</div>${j.dirty ? '<p class="hint">构建使用 Git HEAD，排队时工作区有未提交修改。</p>' : ""}<div class="actions section-gap">
    ${j.built ? archiveFiles.map(([file, label]) => actionLink(path(j.id, file), label, { glyph: "download" })).join("") : ""}
    ${j.execution_contract ? actionLink(path(j.id, "execution_contract.json"), "实际执行清单", { glyph: "download" }) : ""}
    ${j.has_execution_diff ? actionLink(path(j.id, "execution-diff.json"), "执行差异记录", { glyph: "download" }) : ""}
-  </div></section></div>
+  </div></section></div></details>
   ${project ? `<div class="section-gap">${projectContext(project, j)}</div>` : ""}`;
   if (j.source_images?.length) {
     const previews = j.source_images
@@ -842,16 +874,16 @@ function jobPage(j, project) {
 
   if (j.platform) {
     const a = j.analysis;
-    const warnings = Array.isArray(a?.validation_warnings) ? a.validation_warnings : [];
+    const warnings = Array.isArray(a?.validation_warnings) ? a.validation_warnings.map((w) => w.message || w) : [];
     const model = a
       ? `<h3>${esc(a.model)}</h3><p>${esc(a.profile?.positioning)}</p><p class="hint">${esc(a.document_source)} · ${esc(a.commit?.slice(0, 10))}</p>
         ${warnings.length ? `<details><summary>方案校验提示 · ${warnings.length} 条</summary>${warnings.map((warning) => `<p class="hint">${esc(warning)}</p>`).join("")}</details>` : ""}
         <details><summary>功能与源码依据</summary>${(a.profile?.features || []).map((f) => `<div class="row"><div class="grow"><strong>${esc(f.name)}</strong><small>${esc(f.evidence)}</small></div></div>`).join("")}</details>
         <h3>演示数据与临时注入</h3><p>${esc(a.injection?.reason)}</p>${(a.injection?.resources || []).map((r) => `<p class="path">${esc(r.kind)} · ${esc(r.name)}</p>`).join("")}`
-      : '<p class="hint">模型分析成功后显示画像、源码依据和注入清单。</p>';
+      : '<p class="hint">自动选页后显示功能、源码依据和演示数据。</p>';
     content.insertAdjacentHTML(
       "beforeend",
-      `<section class="card section-gap"><div class="section-head"><h2>平台生产记录</h2><small>${esc(j.platform.app_name)} · ${esc(j.platform.code || j.platform.feishu_record_id)}${j.whitepack_batch ? " · " + esc(j.whitepack_batch) : ""}</small></div>${model}${(j.assets?.images || []).map((im) => `<p class="hint">${esc(im.name)} · ${esc(im.provider)} / ${esc(im.model)}</p>`).join("")}</section>`,
+      `<details class="card section-gap" id="production-detail"><summary>平台生产记录</summary><div class="section-head"><small>${esc(j.platform.app_name)} · ${esc(j.platform.code || j.platform.feishu_record_id)}${j.whitepack_batch ? " · " + esc(j.whitepack_batch) : ""}</small></div>${model}${(j.assets?.images || []).map((im) => `<p class="hint">${esc(im.name)} · ${esc(im.provider)} / ${esc(im.model)}</p>`).join("")}</details>`,
     );
   }
 }
@@ -987,7 +1019,7 @@ previewSelection.addEventListener("change", () => {
 });
 
 function renderJob(j, project, poll) {
-  const controls = ["production-events", "build-output", "previous-shots", "whole-batch"];
+  const controls = ["capture-details", "production-detail", "production-events", "build-output", "previous-shots", "whole-batch"];
   const open = controls.map((id) => $("#" + id)?.open);
   const log = $(".production-log");
   const tail = $(".build-output");
@@ -1061,12 +1093,6 @@ async function renderRoute(poll, navigating) {
   const view = route();
   const [section, key] = view.split("/");
   const current = () => id === renderId && view === route();
-  if (section === "agent") {
-    updateNavigation();
-    await renderAgent(key, current, navigating);
-    if (current()) announceCaptureReady();
-    return;
-  }
   const list = !key && ["projects", "jobs", "assets"].includes(section);
   if (navigating) {
     updateNavigation();
@@ -1162,410 +1188,6 @@ async function renderRoute(poll, navigating) {
   if (id === renderId && view === route()) announceCaptureReady();
 }
 let overviewJob = null;
-let agentView;
-const agentDrafts = new Map();
-const agentPendingRequests = new Map();
-const agentEndpoint = (project) => "/api/agent/" + encodeURIComponent(project);
-function setAgentReply(element, text, markdown) {
-  if (markdown && window.renderAgentMarkdown) window.renderAgentMarkdown(element, text);
-  else element.textContent = text;
-}
-function agentURL(panel, surface, query = {}) {
-  return agentEndpoint(panel.dataset.project) + "?" + new URLSearchParams({ surface, ...query });
-}
-function showAgentStatus(panel, view) {
-  const status = panel.querySelector("#agent-status");
-  const send = panel.querySelector("#agent-send");
-  send.disabled = view.sending || view.pending || !panel.querySelector("#agent-input").value.trim();
-  panel.querySelector("#agent-resend").hidden = !view.retry;
-  panel.querySelector("#agent-resend").disabled = view.pending || view.sending;
-  status.textContent = view.error || (view.sending ? "正在发送…" : view.pending ? (view.phase || "正在处理你的消息") + "…"
-    : view.reconnecting ? "连接中断，正在重连…" : "");
-}
-
-function agentRecord(panel, item) {
-  const row = document.createElement("li");
-  row.className = "agent-record";
-  const expandable = ["request", "response", "tool"].includes(item.kind);
-  row.innerHTML = `<div class="agent-event-head"><strong>${esc(item.title)}</strong><time datetime="${esc(item.at)}">${esc(jobTime(item.at))}</time></div>
-    ${item.content ? `<div class="agent-text">${esc(item.content)}</div>` : ""}
-    ${expandable ? '<details><summary>查看原始记录</summary><pre class="agent-payload">正在读取…</pre></details>' : ""}`;
-  const disclosure = row.querySelector("details");
-  disclosure?.addEventListener("toggle", async () => {
-    if (!disclosure.open || disclosure.dataset.loaded || disclosure.dataset.loading) return;
-    disclosure.dataset.loading = "1";
-    const target = disclosure.querySelector("pre");
-    try {
-      const response = await api(`${agentEndpoint(panel.dataset.project)}/events/${item.id}`);
-      try { target.textContent = JSON.stringify(JSON.parse(response.content), null, 2); }
-      catch { target.textContent = response.content; }
-      disclosure.dataset.loaded = "1";
-    } catch (ex) { target.textContent = ex.message; }
-    finally { delete disclosure.dataset.loading; }
-  });
-  return row;
-}
-function attachAgentTrace(panel, row, turn) {
-  if (!turn || row.querySelector(".agent-reply-trace")) return;
-  const disclosure = document.createElement("details");
-  disclosure.className = "agent-reply-trace";
-  disclosure.innerHTML = '<summary>本轮处理详情</summary><p class="hint"></p><ol></ol><button type="button" class="quiet" hidden>加载更早的步骤</button>';
-  row.append(disclosure);
-  let first = 0, loaded = false, loading = false;
-  const status = disclosure.querySelector("p"), entries = disclosure.querySelector("ol"), older = disclosure.querySelector("button");
-  const read = async () => {
-    if (loading) return;
-    loading = true; older.disabled = true; status.textContent = "正在读取…";
-    try {
-      const page = await api(agentURL(panel, "trace", { turn, ...(first ? { before: first } : {}) }));
-      if (!panel.isConnected) return;
-      entries.prepend(...page.events.map((item) => agentRecord(panel, item)));
-      first = page.events[0]?.id || first;
-      older.hidden = !page.more;
-      status.textContent = entries.children.length ? "" : "这轮没有额外处理记录。";
-      loaded = true;
-    } catch (ex) { status.textContent = ex.message; }
-    finally { loading = false; older.disabled = false; }
-  };
-  disclosure.addEventListener("toggle", () => { if (disclosure.open && !loaded) read(); });
-  older.onclick = read;
-}
-
-function showAgentEvents(panel, view, events, prepend = false) {
-  const list = panel.querySelector(".agent-events"), latest = panel.querySelector("#agent-latest");
-  const atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 30;
-  const height = list.scrollHeight;
-  let unread = false;
-  for (const item of prepend ? [...events].reverse() : events) {
-    if (view.seen.has(item.id)) continue;
-    view.seen.add(item.id);
-    if (item.kind === "phase") {
-      if (!prepend && !view.completed.has(item.turn)) view.phase = item.title;
-      continue;
-    }
-    if (!["user", "assistant", "delta", "error"].includes(item.kind)) continue;
-    const terminal = item.kind === "assistant" || item.kind === "error";
-    if (terminal) {
-      view.completed.add(item.turn);
-      if (!prepend) { view.phase = ""; view.pending = false; }
-    }
-    const user = item.kind === "user";
-    let row = user ? null : view.replies.get(item.turn);
-    const streaming = item.kind === "delta";
-    if (!row) {
-      row = document.createElement("li");
-      row.className = "agent-event agent-" + (user ? "user" : "assistant");
-      row.innerHTML = `<loquix-message-item sender="${user ? "user" : "assistant"}"
-        status="${streaming ? "streaming" : "complete"}" model="${user ? "你" : "截图智能体"}"
-        timestamp="${esc(jobTime(item.at))}"><loquix-message-content${streaming ? ' streaming streaming-cursor="caret"' : ""}>
-        <div class="agent-message-body"></div></loquix-message-content></loquix-message-item>`;
-      if (user && item.guidance) row.insertAdjacentHTML("beforeend", '<small class="agent-guidance-note">已作为生产要求</small>');
-      if (!user) view.replies.set(item.turn, row);
-      if (prepend) list.prepend(row); else list.append(row);
-    }
-    const bubble = row.querySelector("loquix-message-item"), body = row.querySelector(".agent-message-body");
-    if (!streaming || bubble.getAttribute("status") === "streaming") {
-      const message = item.kind === "error" ? (item.content || item.title || "本轮处理失败。") : item.content;
-      setAgentReply(body, streaming ? (prepend ? message + body.textContent : body.textContent + message) : message, item.kind === "assistant");
-    }
-    if (terminal) {
-      body.parentElement.removeAttribute("streaming");
-      bubble.setAttribute("status", item.kind === "error" ? "error" : "complete");
-      attachAgentTrace(panel, row, item.turn);
-    }
-    unread = true;
-  }
-  panel.querySelector("#agent-chat-empty").hidden = !!list.children.length;
-  if (!prepend && unread) {
-    if (atEnd || view.follow) { list.scrollTop = list.scrollHeight; latest.hidden = true; }
-    else latest.hidden = false;
-  } else if (prepend) list.scrollTop += list.scrollHeight - height;
-}
-
-function showAgentActivity(panel, view) {
-  const list = panel.querySelector(".agent-activity-events");
-  const records = [...view.activity.records.values()].sort((a, b) => b.id - a.id);
-  const existing = new Map([...list.children].map((entry) => [entry.dataset.jobGroup, entry]));
-  const groups = new Map();
-  for (const item of records) {
-    const key = item.job || "project";
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(item);
-  }
-  for (const [key, node] of existing) if (!groups.has(key)) node.remove();
-  let next = list.firstElementChild;
-  for (const [key, items] of groups) {
-    const last = items[0];
-    let entry = existing.get(key);
-    if (!entry) {
-      entry = document.createElement("li");
-      entry.dataset.jobGroup = key;
-      const task = key === "project" ? "应用记录" : "任务 " + key;
-      entry.innerHTML = `<details data-group="${esc(key)}"><summary><span><strong>${esc(task)}</strong><small></small></span><time></time></summary>
-        <div class="agent-activity-body">${last.job ? `<a class="record-link" href="#jobs/${esc(last.job)}">打开任务</a>` : ""}<ol></ol></div></details>`;
-    }
-    // Reuse expanded nodes and already-read raw records during live updates.
-    if (entry !== next) list.insertBefore(entry, next);
-    next = entry.nextElementSibling;
-    entry.querySelector("summary small").textContent = last.title;
-    const clock = entry.querySelector("summary time");
-    clock.dateTime = last.at; clock.textContent = jobTime(last.at);
-    const container = entry.querySelector("ol");
-    const incident = items.find((x) => x.kind === "incident" || x.title === "已附加失败截图");
-    if (last.job && incident && !entry.querySelector(".agent-failure-frame")) {
-      container.insertAdjacentHTML("beforebegin", `<details class="agent-failure-frame"><summary>本任务最近一次失败画面</summary>
-        <img class="agent-frame" loading="lazy" src="${agentEndpoint(panel.dataset.project)}/jobs/${encodeURIComponent(last.job)}/frame" alt="本任务最近一次失败画面"></details>`);
-    }
-    const rows = new Map([...container.children].map((node) => [node.dataset.eventId, node]));
-    for (const [id, node] of rows) if (!view.activity.records.has(Number(id))) node.remove();
-    let current = container.firstElementChild;
-    for (const item of [...items].reverse()) {
-      const row = rows.get(String(item.id)) || agentRecord(panel, item);
-      row.dataset.eventId = item.id;
-      if (row !== current) container.insertBefore(row, current);
-      current = row.nextElementSibling;
-    }
-  }
-  panel.querySelector("#agent-activity-status").textContent = records.length ? "" : "暂无任务记录。开始截图生产后会显示在这里。";
-}
-
-function streamAgentActivity(panel, view) {
-  const activity = view.activity;
-  if (activity.stream || view.surface !== "activity" || !activity.loaded || !panel.isConnected) return;
-  const last = Math.max(0, ...activity.records.keys());
-  const stream = activity.stream = new EventSource(`${agentEndpoint(panel.dataset.project)}/stream?surface=activity&after=${last}`);
-  const status = panel.querySelector("#agent-activity-status");
-  stream.onmessage = (event) => {
-    if (!panel.isConnected || agentView !== view || view.surface !== "activity") { stream.close(); return; }
-    let item;
-    try { item = JSON.parse(event.data); } catch { return; }
-    if (activity.records.has(item.id)) return;
-    activity.records.set(item.id, item);
-    activity.first ||= item.id;
-    showAgentActivity(panel, view);
-  };
-  stream.onopen = () => {
-    if (panel.isConnected) status.textContent = activity.records.size ? "" : "暂无任务记录。";
-  };
-  stream.onerror = () => { if (panel.isConnected) status.textContent = "正在重连任务记录…"; };
-}
-function closeAgentStreams(view) {
-  view?.stream?.close();
-  if (view) view.stream = null;
-  view?.activity?.stream?.close();
-  if (view?.activity) view.activity.stream = null;
-}
-
-async function loadAgentActivity(panel, view, older = false) {
-  const activity = view.activity, status = panel.querySelector("#agent-activity-status");
-  if (activity.loading) return;
-  if (!older) { activity.stream?.close(); activity.stream = null; }
-  activity.loading = true;
-  const refresh = panel.querySelector("#agent-refresh-activity"), earlier = panel.querySelector("#agent-older-activity");
-  refresh.disabled = earlier.disabled = true;
-  status.textContent = "正在读取任务记录…";
-  try {
-    const page = await api(agentURL(panel, "activity", older && activity.first ? { before: activity.first } : {}));
-    if (!panel.isConnected || agentView !== view) return;
-    if (!older) activity.records.clear();
-    for (const item of page.events) activity.records.set(item.id, item);
-    activity.first = page.events[0]?.id || 0;
-    activity.loaded = true;
-    earlier.hidden = !page.more;
-    showAgentActivity(panel, view);
-    streamAgentActivity(panel, view);
-  } catch (ex) { if (panel.isConnected) status.textContent = ex.message; }
-  finally { activity.loading = false; refresh.disabled = earlier.disabled = false; }
-}
-
-function switchAgentSurface(panel, view, selected) {
-  view.surface = selected;
-  for (const tab of panel.querySelectorAll("[data-agent-surface]")) {
-    const active = tab.dataset.agentSurface === selected;
-    tab.setAttribute("aria-selected", String(active));
-    tab.tabIndex = active ? 0 : -1;
-    panel.querySelector("#" + tab.getAttribute("aria-controls")).hidden = !active;
-  }
-  if (selected === "activity") {
-    if (!view.activity.loaded) loadAgentActivity(panel, view);
-    else streamAgentActivity(panel, view);
-  } else {
-    view.activity.stream?.close();
-    view.activity.stream = null;
-  }
-}
-
-async function renderAgent(key, current, navigating) {
-  if (!stateLoaded || navigating) {
-    const next = await loadState(true);
-    if (!current()) return;
-    state = next;
-    stateLoaded = true;
-    jobsByProject = new Map();
-    for (const job of state.jobs) {
-      if (!jobsByProject.has(job.project)) jobsByProject.set(job.project, []);
-      jobsByProject.get(job.project).push(job);
-    }
-  }
-  const project = state.projects.find((p) => p.id === key && p.fusion_id);
-  const projects = state.projects.filter((p) => p.fusion_id);
-  const sidebar = `<aside class="agent-sidebar" aria-label="应用会话"><label for="agent-search">应用会话</label>
-    <input id="agent-search" type="search" placeholder="搜索应用">
-    <div class="agent-projects">${projects.map((p) => `<a href="#agent/${esc(p.id)}" ${p.id === key ? 'aria-current="page"' : ""}>${esc(p.name)}</a>`).join("")}</div></aside>`;
-  if (!key || !project) {
-    closeAgentStreams(agentView);
-    content.innerHTML = head("应用对话") + `<section class="card agent-layout">${sidebar}
-      <div class="agent-empty">${empty(projects.length ? "选择一个应用查看对话。" : "绑定白包应用后即可开启对话。")}</div></section>`;
-    return;
-  }
-  let panel = $("#agent-panel");
-  if (panel?.dataset.project !== key) {
-    closeAgentStreams(agentView);
-    content.innerHTML = head("应用对话") + `<section class="agent-layout">${sidebar}
-      <section class="card section-gap agent-panel" id="agent-panel" data-project="${esc(key)}">
-        <header class="agent-thread-head"><h2>${esc(project.name)}</h2>${actionLink("#projects/" + key, "应用任务", {style: "quiet"})}</header>
-        <div class="agent-surfaces" role="tablist" aria-label="查看内容">
-          <button id="agent-tab-chat" type="button" role="tab" data-agent-surface="chat" aria-selected="true" aria-controls="agent-surface-chat">对话</button>
-          <button id="agent-tab-activity" type="button" role="tab" data-agent-surface="activity" aria-selected="false" aria-controls="agent-surface-activity" tabindex="-1">任务记录</button>
-        </div>
-        <div class="agent-surface" id="agent-surface-chat" role="tabpanel" aria-labelledby="agent-tab-chat">
-          <button type="button" class="quiet" id="agent-older" hidden>加载更早的对话</button>
-          <div id="agent-chat-empty" class="agent-chat-empty">${empty("还没有对话。可以问某次截图为什么失败，或补充下一次生产的要求。")}</div>
-          <ol class="agent-events" aria-label="应用对话记录"></ol>
-          <button type="button" id="agent-latest" class="quiet" hidden>回到最新回复 ↓</button>
-          <p id="agent-status" class="hint agent-thread-status" role="status">正在读取对话…</p>
-          <form id="agent-form" hidden>
-            <label class="sr-only" for="agent-input">给截图智能体发消息</label>
-            <textarea id="agent-input" rows="2" maxlength="4000" placeholder="询问失败原因，或补充生产要求"></textarea>
-            <div class="agent-composer-actions">
-              <label class="check"><input type="checkbox" name="guidance"> <span>作为后续生产要求</span></label>
-              <div><button type="button" class="quiet" id="agent-resend" hidden>重试发送</button>
-              <button type="submit" class="accent" id="agent-send" disabled>发送</button></div>
-            </div>
-            <p class="hint">默认只是提问。勾选后，这条消息也会用于此应用之后的生产与回修。</p>
-          </form>
-        </div>
-        <div class="agent-surface" id="agent-surface-activity" role="tabpanel" aria-labelledby="agent-tab-activity" hidden>
-          <div class="agent-activity-header"><p class="hint">打包、实拍和自动回修记录。展开任务查看原始证据。</p>
-            <button type="button" class="quiet" id="agent-refresh-activity">刷新</button></div>
-          <p id="agent-activity-status" class="hint" role="status"></p>
-          <ol class="agent-activity-events" aria-label="任务记录"></ol>
-          <button type="button" class="quiet" id="agent-older-activity" hidden>加载更早的任务记录</button>
-          <details class="agent-capabilities"><summary>平台技能与证据</summary><p class="hint"></p></details>
-        </div>
-      </section></section>`;
-    panel = $("#agent-panel");
-    const previous = agentPendingRequests.get(key);
-    const view = agentView = { first: 0, last: 0, sending: !!previous?.sending, pending: false, surface: "chat",
-      retry: previous?.sending ? null : previous?.request,
-      replies: new Map(), completed: new Set(), seen: new Set(), activity: { records: new Map() } };
-    const input = panel.querySelector("#agent-input");
-    const form = panel.querySelector("#agent-form");
-    const guidance = form.elements.guidance;
-    const list = panel.querySelector(".agent-events");
-    const saved = agentDrafts.get(key);
-    input.value = saved?.text || "";
-    guidance.checked = !!saved?.guidance;
-    const saveDraft = () => {
-      if (input.value || guidance.checked) agentDrafts.set(key, { text: input.value, guidance: guidance.checked });
-      else agentDrafts.delete(key);
-      showAgentStatus(panel, view);
-    };
-    input.addEventListener("input", saveDraft);
-    guidance.addEventListener("change", saveDraft);
-    input.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing) {
-        event.preventDefault();
-        if (!panel.querySelector("#agent-send").disabled) form.requestSubmit();
-      }
-    });
-    form.addEventListener("submit", (event) => { event.preventDefault(); sendAgentMessage(panel); });
-    panel.querySelector("#agent-resend").onclick = () => sendAgentMessage(panel, true);
-    for (const tab of panel.querySelectorAll("[data-agent-surface]")) {
-      tab.onclick = () => switchAgentSurface(panel, view, tab.dataset.agentSurface);
-      tab.onkeydown = (event) => {
-        if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-        event.preventDefault();
-        const next = event.key === "Home" ? "chat" : event.key === "End" ? "activity" : view.surface === "chat" ? "activity" : "chat";
-        switchAgentSurface(panel, view, next);
-        panel.querySelector("#agent-tab-" + next).focus();
-      };
-    }
-    panel.querySelector("#agent-refresh-activity").onclick = () => loadAgentActivity(panel, view);
-    panel.querySelector("#agent-older-activity").onclick = () => loadAgentActivity(panel, view, true);
-    panel.querySelector("#agent-latest").onclick = (ev) => { list.scrollTop = list.scrollHeight; ev.currentTarget.hidden = true; };
-    list.addEventListener("scroll", () => {
-      if (list.scrollHeight - list.scrollTop - list.clientHeight < 30) panel.querySelector("#agent-latest").hidden = true;
-      else view.follow = false;
-    });
-    panel.querySelector("#agent-older").onclick = async (event) => {
-      const control = event.currentTarget;
-      if (!view.first || control.disabled) return;
-      control.disabled = true;
-      try {
-        const page = await api(agentURL(panel, "chat", { before: view.first }));
-        if (!panel.isConnected || agentView !== view) return;
-        showAgentEvents(panel, view, page.events, true);
-        view.first = page.events[0]?.id || view.first;
-        control.hidden = !page.more;
-      } catch (ex) { if (panel.isConnected) { view.error = ex.message; showAgentStatus(panel, view); } }
-      finally { control.disabled = false; }
-    };
-  }
-  const view = agentView;
-  if (view.stream || view.loading) return;
-  view.loading = true;
-  try {
-    const data = await api(agentURL(panel, "chat", { after: view.last }));
-    if (!current() || !panel.isConnected || agentView !== view) return;
-    if (!view.last) {
-      view.first = data.events[0]?.id || 0;
-      panel.querySelector("#agent-older").hidden = !data.more;
-    }
-    showAgentEvents(panel, view, data.events);
-    view.last = data.events.at(-1)?.id || view.last;
-    view.pending = !!data.pending;
-    view.error = "";
-    panel.querySelector(".agent-capabilities p").textContent =
-      `技能：${(data.skills || []).join("、")}。证据：${(data.tools || []).join("、")}。`;
-    panel.querySelector("#agent-form").hidden = !data.can_send;
-    showAgentStatus(panel, view);
-    const stream = new EventSource(`${agentEndpoint(key)}/stream?surface=chat&after=${view.last}`);
-    view.stream = stream;
-    stream.onopen = () => {
-      if (!panel.isConnected || agentView !== view) { stream.close(); return; }
-      view.reconnecting = false; showAgentStatus(panel, view);
-    };
-    stream.onmessage = (event) => {
-      if (!panel.isConnected || agentView !== view) { stream.close(); return; }
-      let item;
-      try { item = JSON.parse(event.data); } catch { return; }
-      if (item.id <= view.last) return;
-      showAgentEvents(panel, view, [item]);
-      view.first ||= item.id;
-      view.last = item.id;
-      if (item.kind === "assistant" || item.kind === "error") view.follow = false;
-      showAgentStatus(panel, view);
-    };
-    stream.addEventListener("pending", (event) => {
-      if (!panel.isConnected || agentView !== view) { stream.close(); return; }
-      view.pending = Number(event.data) > 0;
-      if (!view.pending) view.phase = "";
-      showAgentStatus(panel, view);
-    });
-    stream.onerror = () => { if (panel.isConnected) { view.reconnecting = true; showAgentStatus(panel, view); } };
-  } catch (ex) { if (current()) { view.error = ex.message; showAgentStatus(panel, view); } }
-  finally { view.loading = false; }
-}
-
-document.addEventListener("input", (event) => {
-  if (event.target.id !== "agent-search") return;
-  const query = event.target.value.trim().toLocaleLowerCase();
-  for (const link of document.querySelectorAll(".agent-projects a")) {
-    link.hidden = !link.textContent.toLocaleLowerCase().includes(query);
-  }
-});
-
 function announceCaptureReady() {
   if (captureAppReady) return;
   captureAppReady = true;
@@ -1814,7 +1436,7 @@ async function bindingForm(record) {
     row = platformCatalog?.rows.find((r) => r.feishu_record_id === record);
   dialog(
     row?.app_name || project?.name || "平台应用",
-    `<form id="binding-form" data-record="${esc(record)}">${field("本地 Flutter 目录", input("fusionSource", project?.source_override, 'placeholder="优先使用平台绑定的仓库"'), "仅在平台路径缺失或仓库含多个应用时填写。")}${flutterVersionField()}${field("本次设备", `<select id="fusionSerial">${deviceOptions()}</select>`)}<div class="actions dialog-actions"><button type="submit" data-mode="save">仅保存配置</button><button type="submit" class="primary" data-mode="run">分析并准备截图包</button></div></form>`,
+    `<form id="binding-form" data-record="${esc(record)}"><p class="hint">优先从源码识别主 Tab。需要时再补充素材和操作，最终选 4～5 张实拍图。</p>${field("本地 Flutter 目录", input("fusionSource", project?.source_override, 'placeholder="优先使用平台绑定的仓库"'), "仅在平台路径缺失或仓库含多个应用时填写。")}${flutterVersionField()}${field("本次设备", `<select id="fusionSerial">${deviceOptions()}</select>`)}<div class="actions dialog-actions"><button type="submit" data-mode="save">仅保存配置</button><button type="submit" class="primary" data-mode="run">自动准备截图包</button></div></form>`,
   );
 }
 function projectForm(p) {
@@ -2373,53 +1995,6 @@ document.addEventListener("submit", async (e) => {
   }
 });
 
-async function sendAgentMessage(panel, resend = false) {
-  const view = agentView, key = panel.dataset.project;
-  if (!view || view.sending || view.pending || !panel.isConnected) return;
-  const input = panel.querySelector("#agent-input"), guidance = panel.querySelector("[name=guidance]");
-  const previous = agentPendingRequests.get(key);
-  if (previous?.sending) return;
-  const prior = view.retry || previous?.request;
-  const message = resend ? prior?.message : input.value.trim();
-  if (!message) return;
-  const isGuidance = resend ? prior.guidance : guidance.checked;
-  const request = prior && prior.message === message && prior.guidance === isGuidance
-    ? prior : { message, guidance: isGuidance, request_id: crypto.randomUUID() };
-  agentPendingRequests.set(key, {request, sending: true});
-  view.sending = true;
-  view.error = ""; view.retry = null; view.follow = true;
-  showAgentStatus(panel, view);
-  const active = () => {
-    const next = $("#agent-panel");
-    return next?.dataset.project === key && next.isConnected ? [next, agentView] : [];
-  };
-  try {
-    const result = await api(agentEndpoint(key), request);
-    agentPendingRequests.delete(key);
-    const saved = agentDrafts.get(key);
-    if (saved?.text.trim() === request.message && saved?.guidance === request.guidance) agentDrafts.delete(key);
-    const [next, state] = active();
-    if (!state) return;
-    const latestInput = next.querySelector("#agent-input"), latestGuidance = next.querySelector("[name=guidance]");
-    if (latestInput.value.trim() === request.message && latestGuidance.checked === request.guidance) {
-      latestInput.value = ""; latestGuidance.checked = false;
-    }
-    state.pending = !state.completed.has(result.turn);
-    state.retry = null; state.error = "";
-  } catch (ex) {
-    agentPendingRequests.set(key, {request, sending: false});
-    const [, state] = active();
-    if (state) { state.error = ex.message; state.retry = request; }
-  } finally {
-    const [next, state] = active();
-    if (state) { state.sending = false; showAgentStatus(next, state); }
-  }
-}
-
-
-window.addEventListener("hashchange", () => {
-  if (nav() !== "agent") closeAgentStreams(agentView);
-});
 document.addEventListener("input", (e) => {
   if (e.target.id === "fusionSearch") {
     selectedPlatform.clear();
@@ -2518,7 +2093,7 @@ setInterval(async () => {
   const initialized = Boolean(document.querySelector("nav a"));
   if (
     initialized &&
-    !["overview", "projects", "fusion", "assets", "agent"].includes(nav())
+    !["overview", "projects", "fusion", "assets"].includes(nav())
   )
     return;
   refreshing = true;

@@ -118,7 +118,7 @@ class Recipe(BaseModel):
     startup_steps: list[Action] = Field(default_factory=list, max_length=200)
     setup_ready: PageMarkers | None = None
     setup: list[Action] = Field(default_factory=list,max_length=200)
-    targets: list[Target] = Field(min_length=4,max_length=5)
+    targets: list[Target] = Field(min_length=4, max_length=8)
 
     @field_validator("entry_ready", "entry_excludes", "setup_ready", mode="before")
     @classmethod
@@ -134,6 +134,10 @@ class Recipe(BaseModel):
         return self
 
 
+class ManualRecipe(Recipe):
+    targets: list[Target] = Field(min_length=4, max_length=5)
+
+
 class Project(BaseModel):
     name: str = Field(min_length=1,max_length=100)
     mode: Literal["source","apk"]
@@ -142,14 +146,14 @@ class Project(BaseModel):
     adapter: str = ""
     document: str = ""
     demo: str = ""
-    recipe: Recipe
+    recipe: ManualRecipe
 
 
 class ScreenshotReview(BaseModel):
     decision: Literal["reject", "retake", "revise"]
     expected_event: int | None
     note: str = Field(default="", max_length=2000)
-    recipe: Recipe | None = None
+    recipe: ManualRecipe | None = None
 
 
 class Batch(BaseModel):

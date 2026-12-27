@@ -96,14 +96,15 @@ class AnalysisEvidenceTests(TestCase):
         for request in requests[2:]:
             self.assertEqual(request["messages"][1]["content"][1]["image_url"]["url"], image)
         normal, fallback = requests[2:]
-        self.assertEqual(normal["tool_choice"], "none")
-        self.assertIn("tools", normal)
+        self.assertNotIn("tool_choice", normal)
+        self.assertNotIn("tools", normal)
         self.assertNotIn("tools", fallback)
         self.assertNotIn("tool_choice", fallback)
         self.assertFalse(any(m["role"] == "tool" or m.get("tool_calls") for m in fallback["messages"]))
         self.assertIn("first callback", str(fallback["messages"]))
         self.assertIn("last callback", str(fallback["messages"]))
-        self.assertEqual(response["conversation_messages"][:-1], normal["messages"][:-1])
+        self.assertIn("first callback", str(response["conversation_messages"]))
+        self.assertFalse(any(m["role"] == "tool" or m.get("tool_calls") for m in normal["messages"]))
 
     def test_finalization_can_answer_one_new_read_only_request(self):
         source = Mock()
@@ -227,16 +228,16 @@ class AnalysisEvidenceTests(TestCase):
             first = planning.analyze(config, base, lambda _: None)
             requests = [call.args[0] for call in owner.call_args_list]
             failed_request, correction = requests[1:3]
-            self.assertEqual(correction["messages"][:len(failed_request["messages"])], failed_request["messages"])
-            self.assertEqual(correction["tool_choice"], "none")
-            self.assertIn("Agree & Continue", correction["messages"][3]["content"])
+            self.assertEqual(correction["messages"][:2], failed_request["messages"][:2])
+            self.assertNotIn("tools", correction)
+            self.assertIn("Agree & Continue", correction["messages"][-1]["content"])
             revised = planning.analyze({
                 **config, "reference_recipe": first["recipe"], "reference_injection": first["injection"],
                 "reference_commit": config["commit"], "conversation_base": base,
                 "conversation_fingerprint": first["fingerprint"], "capture_requirements": "更新要求",
             }, base / "next-phase", lambda _: None)
             next_request = owner.call_args.args[0]
-            self.assertEqual(next_request["messages"][1:len(correction["messages"])-1], correction["messages"][1:-1])
+            self.assertEqual(next_request["messages"][1:len(failed_request["messages"])], failed_request["messages"][1:])
             self.assertIn("更新要求", next_request["messages"][-1]["content"])
             self.assertNotEqual(first["fingerprint"], revised["fingerprint"])
             source.return_value.call.assert_called_once()

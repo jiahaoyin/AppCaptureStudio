@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart' show HitTestResult;
-import 'package:flutter/material.dart' show ButtonStyleButton, Checkbox, FloatingActionButton, IconButton, Icons, InkResponse, ListTile, TextField, Tooltip;
+import 'package:flutter/material.dart' show BottomNavigationBar, NavigationBar, ButtonStyleButton, Checkbox, FloatingActionButton, IconButton, Icons, InkResponse, ListTile, TextField, Tooltip;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import 'main.dart' as application;
@@ -127,7 +127,28 @@ Future<void> main() async {
                 if (!hit.path.any((entry) => entry.target == box)) continue;
                 final owners = <String>{widget.runtimeType.toString()};
                 final instances = <String, int>{widget.runtimeType.toString(): identityHashCode(el)};
+                // Resolve actual rendered destinations, including icon-only and
+                // RTL bars. Never derive a tap by dividing the screen width.
+                final chain = <Widget>{widget};
+                Map<String, int>? tab;
                 el.visitAncestorElements((ancestor) {
+                  final bar = ancestor.widget;
+                  if (tab == null && bar is NavigationBar && bar.onDestinationSelected != null) {
+                    final matches = bar.destinations.asMap().entries.where((e) => chain.contains(e.value));
+                    if (matches.length == 1) {
+                      tab = {'index': matches.single.key, 'count': bar.destinations.length,
+                        'selected': bar.selectedIndex, 'instance': identityHashCode(ancestor)};
+                    }
+                  }
+                  if (tab == null && bar is BottomNavigationBar && bar.onTap != null) {
+                    final matches = bar.items.asMap().entries.where((e) =>
+                        chain.contains(e.value.icon) || chain.contains(e.value.activeIcon));
+                    if (matches.length == 1) {
+                      tab = {'index': matches.single.key, 'count': bar.items.length,
+                        'selected': bar.currentIndex, 'instance': identityHashCode(ancestor)};
+                    }
+                  }
+                  chain.add(bar);
                   final type = ancestor.widget.runtimeType.toString();
                   owners.add(type);
                   instances.putIfAbsent(type, () => identityHashCode(ancestor));
@@ -136,6 +157,7 @@ Future<void> main() async {
                 final row = <String,Object>{'label': label ?? source ?? stable.first, 'x': (point.dx * view.devicePixelRatio).round(),
                   'y': (point.dy * view.devicePixelRatio).round(), 'editable': widget is TextField,
                   'owners': owners.toList(), 'instances': instances,
+                  if (tab != null) 'tab': tab!,
                   if (widget is TextField && !widget.obscureText && widget.controller != null)
                     'inputFocus': focused.contains(el) || (widget.focusNode?.hasFocus ?? false),
                   if (widget is ErrorWidget) 'render_error': true};

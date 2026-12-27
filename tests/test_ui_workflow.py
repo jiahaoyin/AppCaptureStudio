@@ -81,7 +81,7 @@ class CaptureUITest(unittest.TestCase):
         if url.hostname != "capture.test":
             self.errors.append("Unexpected origin " + req.url)
             return route.abort()
-        if path in ("/", "/app.js", "/style.css", "/appearance.js", "/conversation-components.bundle.js"):
+        if path in ("/", "/app.js", "/style.css", "/appearance.js"):
             return route.fulfill(path=WEB / (path.lstrip("/") or "index.html"))
         if path.endswith(".png"):
             return route.fulfill(body=PHONE, content_type="image/svg+xml")
@@ -118,6 +118,10 @@ class CaptureUITest(unittest.TestCase):
                 return route.fulfill(json={"state": "queued"})
             if path.endswith("/deliver"):
                 self.job.update(state="delivered", delivery_eligible=False)
+                if self.job.get("scene_policy"):
+                    selected = {s["file"]: s for s in self.job["shots"]}
+                    self.job["shots"] = [selected[name] for name in req.post_data_json["files"]]
+                    self.job["delivery_targets"] = [s["target"] for s in self.job["shots"]]
                 if not self.job["platform"]:
                     return route.fulfill(json={"handoff": None})
                 self.job.update(handoff={"status": "failed", "message": "平台离线"})
@@ -183,7 +187,7 @@ class CaptureUITest(unittest.TestCase):
         version = page.get_by_label("Flutter 打包版本")
         expect(version).to_have_value("3.29.3")
         version.select_option("3.44.8")
-        page.get_by_role("button", name="分析并准备截图包").click()
+        page.get_by_role("button", name="自动准备截图包").click()
         expect(page.locator("#modal")).to_be_hidden()
         self.assertEqual(self.posts[-1][1]["flutter_version"], "3.44.8")
 
@@ -305,109 +309,29 @@ class CaptureUITest(unittest.TestCase):
         self.assertEqual(self.posts[-1][1]["decision"], "retake")
         self.assertEqual(self.posts[-1][1]["expected_event"], 7)
 
-    def agent_fixture(self):
-        self.agent_queries = []
-        self.agent_posts = []
-        self.agent_fail_first = False
-        self.page.add_init_script("""window.agentStreams = [];
-          window.EventSource = class extends EventTarget {
-            constructor(url) { super(); this.url = url; window.agentStreams.push(this); queueMicrotask(() => this.onopen?.()); }
-            close() { this.closed = true; }
-            event(type, data) {
-              const event = new MessageEvent(type, {data: JSON.stringify(data)});
-              if (type === 'message') this.onmessage?.(event); else this.dispatchEvent(event);
-            }
-          };
-          if (!crypto.randomUUID) Object.defineProperty(crypto,'randomUUID',{value: () => 'fixture-request-0001'});
-        """)
-        self.page.route("**/api/state", lambda route: route.fulfill(json=dict(jobs=[], projects=[
-            dict(id="a", name="应用 A", fusion_id="rec-a"), dict(id="b", name="应用 B", fusion_id="rec-b"),
-        ])))
+    def test_scene_suggestions_allow_optional_failure_and_protect_core(self):
+        page = self.page
+        self.job.update(state="review", scene_policy={"min": 4, "max": 5, "core": ["flow"]},
+                        recommended=[shot(i)["file"] for i in (1, 0, 2, 3)],
+                        scene_failures={"auto": "画面重复"}, delivery_eligible=True)
+        page.goto(BASE + "#jobs/batch1")
+        expect(page.locator('input[name="shot"]:checked')).to_have_count(4)
+        expect(page.locator(".scene-spare")).to_contain_text("画面重复")
+        expect(page.locator("#approve-delivery")).to_be_enabled()
+        page.locator('input[value="page-1.png"]').uncheck()
+        expect(page.locator("#approval-status")).to_contain_text("核心功能")
+        expect(page.locator("#approve-delivery")).to_be_disabled()
+        page.locator('input[value="page-1.png"]').check()
+        page.set_viewport_size({"width": 375, "height": 850})
+        self.assertTrue(page.evaluate("document.body.scrollWidth <= innerWidth"))
+        page.locator("#approve-delivery").click()
+        expect(page.locator(".archive-status")).to_contain_text("平台离线")
+        self.assertEqual(self.posts[-1][1]["files"], self.job["recommended"])
 
-        def record(id, kind, title="", content="", turn="t1", job="", **extra):
-            return dict(id=id, kind=kind, title=title, content=content, turn=turn, job=job,
-                        at="2026-12-16T07:00:00+00:00", **extra)
-
-        def endpoint(route):
-            request = route.request
-            url = urlsplit(request.url)
-            if request.method == "POST":
-                self.agent_posts.append(request.post_data_json)
-                if self.agent_fail_first and len(self.agent_posts) == 1:
-                    return route.fulfill(status=400, json={"detail": "模拟发送失败"})
-                return route.fulfill(json={"turn": "new-turn"})
-            if "/events/" in url.path:
-                return route.fulfill(json={"content": '{"actual":"request"}'})
-            from urllib.parse import parse_qs
-            query = parse_qs(url.query)
-            surface = query.get("surface", ["all"])[0]
-            self.agent_queries.append(surface)
-            if surface == "activity":
-                events = [record(10, "status", "开始构建", turn="", job="capture1"),
-                          record(11, "status", "生成候选", turn="", job="capture1")]
-            elif surface == "trace":
-                events = [record(3, "request", "模型读取源码")]
-            elif url.path.endswith("/a"):
-                events = [record(1, "user", content="想核对样例", guidance=1),
-                          record(5, "assistant", content="这是我的答复")]
-            else:
-                events = []
-            return route.fulfill(json=dict(events=events, more=False, pending=0, can_send=True, skills=[], tools=[]))
-
-        self.page.route("**/api/agent/**", endpoint)
-        self.page.goto(BASE + "#agent/a")
-
-    def test_agent_keeps_chat_trace_and_production_visibly_separate(self):
-        self.agent_fixture()
-        expect(self.page.get_by_text("这是我的答复")).to_be_visible()
-        expect(self.page.get_by_text("已作为生产要求")).to_be_visible()
-        self.assertEqual(self.agent_queries, ["chat"])
-        self.page.get_by_text("本轮处理详情").click()
-        expect(self.page.get_by_text("模型读取源码")).to_be_visible()
-        expect(self.page.get_by_text("开始构建")).to_have_count(0)
-        self.page.get_by_role("tab", name="任务记录").click()
-        expect(self.page.get_by_text("这是我的答复")).to_be_hidden()
-        self.page.get_by_text("任务 capture1").click()
-        expect(self.page.get_by_text("开始构建")).to_be_visible()
-        self.assertEqual(self.page.locator(".agent-activity-events > li").count(), 1)
-        self.page.evaluate("""() => window.agentStreams.at(-1).event('message',
-          {id:12,job:'capture1',turn:'',kind:'status',title:'实拍完成',at:'2026-12-16T07:01:00+00:00',content:''})""")
-        expect(self.page.get_by_text("实拍完成", exact=True)).to_have_count(2)
-        expect(self.page.get_by_text("开始构建")).to_be_visible()
-        self.page.get_by_role("tab", name="任务记录").press("ArrowLeft")
-        self.assertTrue(self.page.evaluate("window.agentStreams.at(-1).closed"))
-        expect(self.page.get_by_text("这是我的答复")).to_be_visible()
-        self.page.set_viewport_size({"width": 390, "height": 820})
-        self.assertLessEqual(self.page.locator("#agent-panel").evaluate("(x) => x.scrollWidth - x.clientWidth"), 1)
-
-    def test_agent_preserves_draft_and_retry_identity_then_finishes_stream(self):
-        self.agent_fail_first = True
-        self.agent_fixture()
-        self.agent_fail_first = True
-        field = self.page.get_by_role("textbox", name="给截图智能体发消息")
-        field.fill("这个草稿不能丢")
-        self.page.get_by_role("link", name="应用 B").click()
-        expect(field).to_have_value("")
-        self.page.get_by_role("link", name="应用 A").click()
-        expect(field).to_have_value("这个草稿不能丢")
-        self.page.get_by_role("checkbox", name="作为后续生产要求").check()
-        self.page.get_by_role("button", name="发送", exact=True).click()
-        expect(self.page.get_by_text("模拟发送失败")).to_be_visible()
-        expect(field).to_have_value("这个草稿不能丢")
-        self.page.get_by_role("link", name="应用 B").click()
-        self.page.get_by_role("link", name="应用 A").click()
-        self.page.get_by_role("button", name="重试发送").click()
-        expect(field).to_have_value("")
-        self.assertEqual(self.agent_posts[0], self.agent_posts[1])
-        self.assertTrue(self.agent_posts[1]["guidance"])
-        self.page.evaluate("""() => {
-          const stream = window.agentStreams.at(-1);
-          const fields = {turn:'new-turn', at:'2026-12-16T07:00:00+00:00'};
-          stream.event('message', {...fields,id:6,kind:'delta',content:'流式'});
-          stream.event('message', {...fields,id:7,kind:'delta',content:'片段'});
-        }""")
-        expect(self.page.get_by_text("流式片段")).to_be_visible()
-        self.page.evaluate("""() => window.agentStreams.at(-1).event('message',
-          {turn:'new-turn', at:'2026-12-16T07:00:00+00:00',id:8,kind:'assistant',content:'完整回复'})""")
-        expect(self.page.get_by_text("完整回复", exact=True)).to_have_count(1)
-        expect(self.page.get_by_text("流式片段")).to_have_count(0)
+    def test_quota_wait_and_removed_conversation(self):
+        self.job.update(state="waiting", recovery={"category": "quota", "stage": "analysis",
+                        "retry_at": "2026-12-27T07:00:00+00:00"}, note="等待额度")
+        self.page.goto(BASE + "#jobs/batch1")
+        expect(self.page.locator("#live-progress")).to_contain_text("自动续跑")
+        expect(self.page.locator("nav")).not_to_contain_text("应用对话")
+        expect(self.page.locator('[data-act="op:auto"]')).to_have_count(0)

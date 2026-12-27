@@ -53,6 +53,35 @@ def get(path, params=None, *, timeout=20):
 
 
 def owner_call(request, *, timeout=None, on_delta=None):
+    """Share explicit quota windows across queued tasks on the same provider only."""
+    from . import recovery, workflow
+
+    channel = None
+    if request["operation"] in {"analyze", "rank_scenes"} and request.get("route_fingerprint"):
+        channel = ("text", request["route_fingerprint"], request.get("model"))
+    elif request["operation"] == "illustration":
+        channel = ("image", request["provider"], request.get("model"))
+    if channel is None or not (workflow.DATA / "studio.sqlite3").is_file():
+        return _owner_request(request, timeout=timeout, on_delta=on_delta)
+    key = json.dumps(channel)
+    with workflow.db() as conn:
+        row = conn.execute("SELECT until_epoch FROM model_cooldown WHERE channel=?", (key,)).fetchone()
+    remaining = row[0] - int(time.time()) if row else 0
+    if remaining > 0:
+        raise ValueError(f"模型额度等待 {remaining} 秒")
+    try:
+        return _owner_request(request, timeout=timeout, on_delta=on_delta)
+    except ValueError as exc:
+        seconds = recovery.quota_delay(str(exc))
+        if seconds:
+            with workflow.db() as conn:
+                conn.execute("""INSERT INTO model_cooldown VALUES (?,?) ON CONFLICT(channel)
+                                DO UPDATE SET until_epoch=max(until_epoch,excluded.until_epoch)""",
+                             (key, int(time.time()) + seconds))
+        raise
+
+
+def _owner_request(request, *, timeout=None, on_delta=None):
     if timeout is None:
         from .fusion_runtime import ANALYSIS_REQUEST_TIMEOUT
         timeout = 2 * ANALYSIS_REQUEST_TIMEOUT + 25 if request["operation"] in {"analyze", "agent_chat"} else 345

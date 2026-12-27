@@ -234,6 +234,8 @@ def _indexed_main_tabs(source, code, pairs, containers, flutter_version):
                               source[begin:end])
             label = title[2] if title and not SENSITIVE.search(title[2]) else None
             tab = {"bar": name, "index": tab_index, "page": destination[1]}
+            if re.search(r"\b(?:Navigator|showDialog|showModalBottomSheet|launchUrl|pushNamed|signOut|delete)\b", callback):
+                tab["conditional"] = True
             if label:
                 tab["label"] = label
                 tab["indexed_navigation"] = True
@@ -1426,7 +1428,7 @@ def _check_markers(recipe):
 
 
 def validate_plan(raw, proof, storage, *, verified_prefix=(), warnings=None, strict_source=False,
-                  previous_recipe=None, prefer_populated=False):
+                  previous_recipe=None, prefer_populated=False, scene_mode=False):
     warnings = warnings if warnings is not None else []
     if not isinstance(raw, dict):
         raise ValueError("模型应返回包含画像、配方和注入清单的对象")
@@ -1523,7 +1525,9 @@ def validate_plan(raw, proof, storage, *, verified_prefix=(), warnings=None, str
     # Target identity is frozen during automatic repair. Apply the four-tab
     # budget while creating a fresh plan, then require later repairs to keep
     # that compiled target set intact.
-    if previous_recipe is None:
+    if not scene_mode and len(recipe.targets) > 5:
+        raise ValueError("固定计划最多支持五个目标")
+    if previous_recipe is None and not scene_mode:
         normalize_tab_target_budget(recipe, proof, verified_prefix=verified_prefix, warnings=warnings)
     if not recipe.summary.strip():
         recipe.summary = "、".join(target.title for target in recipe.targets)
@@ -2418,11 +2422,20 @@ def compose_device_repair(raw, previous, previous_injection, previous_profile, o
     seen = set()
     allowed = {"id", "steps", "selector_patch", "ready", "ready_excludes", "demo_ready", "skip_steps_if_ready"}
     for update in targets:
-        if not isinstance(update, dict) or set(update) - allowed:
-            raise ValueError("目标修订仅支持 id、steps 和页面就绪条件")
+        if not isinstance(update, dict):
+            raise ValueError("目标修订应为对象")
         target_id = update.get("id")
         if not isinstance(target_id, str) or target_id not in by_id or target_id in seen:
             raise ValueError("目标修订必须引用唯一的原配方 ID")
+        # Some providers echo frozen fields in a patch. Equal copies are no-ops.
+        for field in ("title", "evidence"):
+            if field in update:
+                if update[field] != by_id[target_id].get(field, ""):
+                    raise ValueError(f"目标 {target_id} 的 {field} 与原值不一致，回修不能更换目标")
+                update = {key: value for key, value in update.items() if key != field}
+        unknown = set(update) - allowed
+        if unknown:
+            raise ValueError(f"目标 {target_id} 修订不支持字段 {', '.join(sorted(unknown))}，请仅提交 id 和变化的操作或就绪条件")
         seen.add(target_id)
         if "selector_patch" in update:
             selector = update["selector_patch"]
@@ -2699,7 +2712,7 @@ def analyze(config,base,report):
         "main_tabs 是已识别的导航证据，可以通过源码工具补充未识别的主 Tab。"
         "按 main_tabs 的控件标签与目的页面对应关系编排点击，不要把目标页的简称或其他 Tab 的名称当作入口。"
         "对于已有可执行图标的独立业务 Tab，先确定每个 Tab 的可拍画面和必要数据，再安排同一编辑流程的多个步骤。"
-        "收藏空页先按源码从列表收藏一条样例再拍。回修主 Tab 时优先修复点击和结果页验收，证据确认无法展示时再说明并换目标。"
+        "收藏空页先按源码从列表收藏一条样例再拍。回修主 Tab 时优先修复点击和结果页验收，设备回修阶段保留原目标，无法展示时说明原因。"
         "目标对应主 Tab 时，ready 使用该页真实的 widget:类名并保留独有正文。"
         "同一个文件可能包含页面和多个列表项组件，不要因而换掉已选好的主 Tab。"
         "用 before 验证点击前同一视口，expect 验证点击结果，ready 验证可拍画面。优先用 widget:类名加独有正文。"
@@ -2784,6 +2797,18 @@ def analyze(config,base,report):
         "可以用工具自主核实整个应用仓库，按实际源码和设备现场规划。"
         "静态推断分歧会记录为提示，最终以设备上的控件定位、动作结果和截图质量验收。"
     )
+    if config.get("scene_mode") and not config.get("observations"):
+        system = system.replace("4 或 5 张", "4 至 8 张").replace("4～5", "4～8")
+        system += (
+            "\n每个目标是一个候选。优先安排能独立切换的主 Tab，然后按依赖顺序安排编辑和结果。"
+            "有足够内容时提供 6 至 8 项，前五项体现互补能力，余下供补位，最终选 4 至 5 张。"
+            "若多个场景可以分别从同一个业务入口启动，在 entry_ready 给出入口组件和固定标签，"
+            "各场景首个 tap 的 before 完整复用该入口；仅真正依赖上一场景时才串联。"
+            "顶层可选 core_targets 为能单独体现核心功能的目标 ID 数组，其中任一即可；没有明确核心时省略。"
+        )
+    if config.get("scene_mode") and config.get("observations"):
+        system = system.replace("4 或 5 张", "与原计划同数量的").replace("4～5 个目标", "原有目标").replace(
+            "4～5 张目标", "原有目标")
     request_profile = {"reasoning_effort": ANALYSIS_REASONING_EFFORT, "max_tokens": ANALYSIS_MAX_TOKENS,
                        "context_budget": ANALYSIS_CONTEXT_TOKENS, "compact_at": ANALYSIS_COMPACT_TOKENS,
                        "source_tools": bool(source), "conversation_version": 10}
@@ -2818,7 +2843,7 @@ def analyze(config,base,report):
         recipe, profile, injection = validate_plan(
             raw, proof, storage, verified_prefix=verified_prefix, warnings=warnings,
             strict_source=strict_source, previous_recipe=previous if config.get("observations") else None,
-            prefer_populated=prefer_populated)
+            prefer_populated=prefer_populated, scene_mode=config.get("scene_mode", False))
         if strict_source:
             if config.get("observations") and previous and "previous_injection" in supplied:
                 injection = _normalize_device_repair(recipe, injection, previous, supplied["previous_injection"], warnings)
@@ -3064,6 +3089,9 @@ def analyze(config,base,report):
                       profile=profile, recipe=recipe.model_dump(),
                       injection=injection, source_files=list(proof["screens"]), repair_attempts=failures,
                       retry_counts=retry_counts, validation_warnings=warnings, fallbacks=fallbacks)
+        if config.get("scene_mode") and isinstance(raw.get("core_targets"), list):
+            result["core_targets"] = [key for key in raw["core_targets"] if isinstance(key, str)
+                                      and any(t.id == key for t in recipe.targets)]
         if project:
             result["guidance_id"] = agent_context.get("guidance_id", 0)
         conversation = {"scope": scope, "commit": config["commit"], "model": model, "route": channel.get("route_fingerprint"),

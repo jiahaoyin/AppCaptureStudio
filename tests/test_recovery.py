@@ -173,6 +173,30 @@ class ProductionRecoveryTests(unittest.TestCase):
         with flow.db() as conn:
             conn.execute("UPDATE job_recovery SET retry_at=? WHERE job=?", ("2000-01-01T00:00:00+00:00", key))
 
+    def test_quota_resumes_after_restart_without_reserving_the_queue_or_exhausting_budget(self):
+        self.enqueue("limited")
+        self.enqueue("local")
+        for i in range(5):
+            flow.mark("limited", "running", "分析", "analysis")
+            flow._record_failure(flow.get("limited"), ValueError("usage_limit_reached"))
+            status = flow.recovery_status("limited")
+            self.assertEqual(status["category"], "quota")
+            delay = datetime.fromisoformat(status["retry_at"]) - datetime.fromisoformat(flow.now())
+            self.assertAlmostEqual(delay.total_seconds(), 18000, delta=3)
+            flow.init()
+            if i == 0:
+                self.assertEqual(flow._claim_next()["id"], "local")
+                flow.mark("local", "review", "已采集", "review")
+            self.assertIsNone(flow._claim_next())
+            self.make_due("limited")
+            self.assertEqual(flow._claim_next()["id"], "limited")
+        flow._record_failure(flow.get("limited"), ValueError("模型额度等待 67 秒"))
+        status = flow.recovery_status("limited")
+        delay = datetime.fromisoformat(status["retry_at"]) - datetime.fromisoformat(flow.now())
+        self.assertAlmostEqual(delay.total_seconds(), 67, delta=3)
+        flow.cancel("limited")
+        self.assertIsNone(flow._claim_next())
+
     def test_cancelled_queue_and_backoff_survive_restart(self):
         self.enqueue("queued")
         self.enqueue("waiting")

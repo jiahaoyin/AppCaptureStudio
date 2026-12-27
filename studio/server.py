@@ -1,4 +1,3 @@
-import asyncio
 import hashlib
 import json
 import os
@@ -7,11 +6,10 @@ import shutil
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Literal
 from urllib.parse import urlparse
 
-from fastapi import Body, FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -20,10 +18,10 @@ from .build import flutter_path, source_info
 from .capture import devices
 from .common import DATA, ROOT, read, save
 from .models import DEFAULT_FLUTTER_VERSION, FLUTTER_VERSIONS, Batch, Project, ScreenshotReview
-from . import agent, cleanup, fusion, notifications
+from . import cleanup, fusion, notifications, scenes
 
 UI_DIR = ROOT / "web"
-UI_ASSETS = ("appearance.js", "style.css", "app.js", "conversation-components.bundle.js")
+UI_ASSETS = ("appearance.js", "style.css", "app.js")
 UI_ASSET_PATHS = frozenset(f"/{name}" for name in UI_ASSETS)
 REVALIDATE = "no-cache, must-revalidate"
 
@@ -47,12 +45,10 @@ async def lifespan(app):
         notice_thread = threading.Thread(target=notifications.worker,args=(stop,),name="capture-feishu",daemon=True)
         cleanup_thread = threading.Thread(target=cleanup.worker,args=(stop,),name="capture-cleanup",daemon=True)
         catalog_thread = threading.Thread(target=fusion.catalog_worker,args=(stop,),name="capture-catalog",daemon=True)
-        agent_thread = threading.Thread(target=agent.worker, args=(stop,), name="capture-agent", daemon=True)
         thread.start()
         notice_thread.start()
         cleanup_thread.start()
         catalog_thread.start()
-        agent_thread.start()
         try:
             yield
         finally:
@@ -62,7 +58,6 @@ async def lifespan(app):
             notice_thread.join()
             cleanup_thread.join()
             catalog_thread.join()
-            agent_thread.join()
 
 
 app = FastAPI(title="AppCapture Studio",lifespan=lifespan,docs_url=None,redoc_url=None)
@@ -72,11 +67,6 @@ app.add_middleware(TrustedHostMiddleware,allowed_hosts=["localhost","127.0.0.1",
 @app.middleware("http")
 async def local_requests(request: Request, next_handler):
     origin = request.headers.get("origin")
-    if request.url.path.startswith("/api/agent/") and (
-        request.client is None or request.client.host not in {"127.0.0.1", "::1"}
-        or request.headers.get("sec-fetch-site") == "cross-site"
-    ):
-        return JSONResponse({"detail": "应用对话限本机工作站访问"}, 403)
     if request.url.path == "/api/internal/feishu/decision" and request.method == "POST":
         if origin is not None or request.client is None or request.client.host not in {"127.0.0.1","::1"}:
             return JSONResponse({"detail":"审批回调仅接受本地服务"},403)
@@ -86,8 +76,6 @@ async def local_requests(request: Request, next_handler):
     response = await next_handler(request)
     if request.url.path in UI_ASSET_PATHS:
         response.headers["Cache-Control"] = REVALIDATE
-    elif request.url.path.startswith("/api/agent/"):
-        response.headers["Cache-Control"] = "no-store"
     return response
 
 
@@ -116,83 +104,6 @@ def state():
 @app.get("/api/status")
 def status():
     return {"service":"appcapture-studio","version":3}
-
-
-@app.get("/api/agent/{project}")
-def agent_conversation(project: str, after: int = Query(0, ge=0), before: int = Query(0, ge=0),
-                       surface: Literal["all", "chat", "activity", "trace"] = "all",
-                       turn: str = Query("", max_length=64)):
-    result = agent.events(project, after=after, before=before, surface=surface, turn=turn)
-    if result is None:
-        raise HTTPException(404, "应用不存在")
-    return result
-
-
-@app.get("/api/agent/{project}/events/{event}")
-def agent_event(project: str, event: int):
-    result = agent.event_content(project, event)
-    if result is None:
-        raise HTTPException(404, "对话记录不存在")
-    return {"content": result}
-
-
-@app.get("/api/agent/{project}/stream")
-async def agent_stream(request: Request, project: str, after: int = Query(0, ge=0),
-                       surface: Literal["all", "chat", "activity"] = "all"):
-    last = request.headers.get("last-event-id", "")
-    if re.fullmatch(r"\d{1,18}", last):
-        after = max(after, int(last))
-    if await asyncio.to_thread(agent.events, project, after=after, surface=surface) is None:
-        raise HTTPException(404, "应用不存在")
-
-    async def events():
-        cursor = after
-        pending = None
-        idle = 0
-        while not await request.is_disconnected():
-            page = await asyncio.to_thread(agent.events, project, after=cursor, surface=surface)
-            if page is None:
-                return
-            for item in page["events"]:
-                cursor = item["id"]
-                yield f"id: {cursor}\nevent: message\ndata: {json.dumps(item, ensure_ascii=False)}\n\n"
-            if pending != page["pending"]:
-                pending = page["pending"]
-                yield f"event: pending\ndata: {pending}\n\n"
-            idle += 1
-            if idle % 10 == 0:
-                yield ": heartbeat\n\n"
-            if not page["more"]:
-                await asyncio.sleep(1)
-
-    return StreamingResponse(events(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
-
-
-@app.get("/api/agent/{project}/jobs/{job_id}/frame")
-def agent_failure_frame(project: str, job_id: str):
-    from .common import child, sha
-
-    job = flow.get(job_id)
-    if job["project"] != project:
-        raise HTTPException(404, "没有本批次的失败截图")
-    base = flow.folder(job)
-    incident = base / "navigation-failure.json"
-    frame = read(incident).get("frame") if incident.is_file() else None
-    digest = frame.get("sha256") if isinstance(frame, dict) else None
-    if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
-        raise HTTPException(404, "没有本批次的失败截图")
-    path = child(base, f"failure-frames/{digest}.jpg")
-    if not path.is_file() or sha(path) != digest:
-        raise HTTPException(404, "失败截图无法校验")
-    return FileResponse(path, media_type="image/jpeg")
-
-
-@app.post("/api/agent/{project}")
-def send_agent_message(project: str, message: str = Body(min_length=1, max_length=4000),
-                       guidance: bool = Body(False), request_id: str = Body(pattern=r"^[a-zA-Z0-9-]{8,80}$")):
-    if not message.strip():
-        raise ValueError("请输入消息")
-    return {"turn": agent.submit(project, message.strip(), guidance, request_id)}
 
 
 @app.get("/api/notifications/feishu")
@@ -467,9 +378,19 @@ def job_detail(key):
         archived = [shot for shot in [*flow.archived_candidates(base), *flow.shots(base)]
                     if shot.get("file") not in active_names and flow.candidate_path(base, shot)]
         previous = list({shot["target"]: shot for shot in archived}.values())
+    scene_policy = (config.get("execution_contract") or {}).get("scene_policy")
+    recommendation, failures = [], {}
+    if scene_policy:
+        if job["state"] == "delivered":
+            required = [s["target"] for s in candidates]
+        else:
+            ranking = read(base / "ranking.json") if (base / "ranking.json").is_file() else {}
+            order = ranking.get("order", []) if ranking.get("files") == [s["sha256"] for s in candidates] else []
+            recommendation = scenes.choose(scene_policy, candidates, order)
+            if (base / "scene-report.json").is_file():
+                failures = read(base / "scene-report.json").get("failures", {})
     eligible = bool(required and job["state"] in {"review", "attention"} and
-                    len(required) == len(candidates) == len({shot["sha256"] for shot in candidates}) and
-                    set(required) == {shot["target"] for shot in candidates})
+                    scenes.valid_selection(scene_policy, required, recommendation or candidates))
     analysis = read(base/"analysis.json") if (base/"analysis.json").is_file() else None
     recipe = config.get("recipe") or (analysis or {}).get("recipe") or {}
     targets = [target for target in recipe.get("targets", []) if not flow.is_feedback(target)]
@@ -494,6 +415,7 @@ def job_detail(key):
     incident = startup.get("failure", {})
     startup_issue = incident.get("message") if startup.get("state") == "failed" else None
     return dict(**job,targets=targets,delivery_targets=required,delivery_eligible=eligible,commit=config.get("commit"),
+                scene_policy=scene_policy, recommended=[s["file"] for s in recommendation], scene_failures=failures,
                 summary=recipe.get("summary",""),recipe=recipe,source=config.get("source",""),dirty=config.get("dirty"),
                 screenshot_review={k: review[k] for k in ("decision", "note") if k in review},
                 previous_shots=previous, progress_shots=progress, legacy_archive=bool(legacy_archive),
@@ -550,8 +472,10 @@ def sync_delivery(key, confirmed: str = ""):
     with flow.mutex:
         target_ids = flow.delivery_targets(job)
         approved = flow.delivery_candidates(job)
-        if (not target_ids or len(approved) != len(target_ids)
-                or {shot["target"] for shot in approved} != set(target_ids)):
+        policy = (cfg.get("execution_contract") or {}).get("scene_policy")
+        valid = (scenes.valid_selection(policy, target_ids, approved) if policy else
+                 len(approved) == len(target_ids) and {shot["target"] for shot in approved} == set(target_ids))
+        if not target_ids or not valid:
             raise ValueError("归档缺少完整的本轮执行凭证，旧档仅供查看和下载，不能同步")
         flow.mark(key, "delivered", "正在校验 LogoGen 应用记录", "delivery")
         try:

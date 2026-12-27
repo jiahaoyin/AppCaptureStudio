@@ -114,6 +114,12 @@ def _approved_recipe(base, job_id, contract):
                                          separators=(",", ":"), allow_nan=False).encode()).hexdigest()
     required = [target.id for target in recipe.targets]
     shots = manifest["screenshots"]
+    pool = required
+    if contract.get("scene_policy"):
+        from .scenes import valid_selection
+        if not valid_selection(contract["scene_policy"], pool, shots):
+            raise ValueError("归档选片与本次执行不一致")
+        required = [shot["target"] for shot in shots]
     selection = {"plan_sha256": plan_hash, "review_revision": manifest.get("review_revision"),
                  "screenshots": [[s["target"], s["source_file"], s["sha256"], s["checkpoint"], s["serial"]]
                                  for s in shots]}
@@ -124,7 +130,7 @@ def _approved_recipe(base, job_id, contract):
             or manifest.get("selection_sha256") != digest
             or manifest.get("review_revision") != contract.get("review_revision")
             or manifest.get("plan_sha256") != plan_hash or contract.get("plan_sha256") != plan_hash
-            or required != contract.get("required_targets") or len(shots) != len(required)
+            or pool != contract.get("required_targets") or len(shots) != len(required)
             or {shot["target"] for shot in shots} != set(required)):
         raise ValueError("交付批次、配方或完整目标与本次执行不一致")
     checkpoints = set()
@@ -136,7 +142,8 @@ def _approved_recipe(base, job_id, contract):
                 or shot.get("file") != relative or sha(child(directory, relative)) != shot["sha256"]):
             raise ValueError("未通过设备、检查点或交付图片校验，不能记录跨应用经验")
         checkpoints.add(checkpoint)
-    return recipe
+    # Exclude skipped and rejected candidates from future recommendations.
+    return recipe.model_copy(update={"targets": [t for t in recipe.targets if t.id in required]})
 
 
 def record_delivery(data, base, job_id, config):

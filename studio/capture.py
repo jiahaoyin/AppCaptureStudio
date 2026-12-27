@@ -1060,6 +1060,52 @@ class Device:
             return False
         return receipt.get("token") == token and receipt.get("applied") is True
 
+    def select_tab(self, route):
+        """Use hit-tested Flutter identities, with exact live labels/source as fallback."""
+        self.foreground()
+        self.hide_keyboard()
+        bar, index, count = route["bar"], route["index"], route["count"]
+        material = bar in {"NavigationBar", "BottomNavigationBar"}
+        rows = []
+        for attempt in range(3):
+            rows = self.flutter_labels()
+            labels = [row["label"] for row in rows]
+            if self.startup_blocker(labels):
+                break
+            scoped = [r for r in rows if bar in r.get("owners", ())] if material else rows
+            tagged = [r for r in scoped if r.get("tab")]
+            points = set()
+            if tagged:
+                instances = {(r["tab"]["instance"], r["tab"]["count"]) for r in tagged}
+                if len(instances) != 1 or next(iter(instances))[1] != count:
+                    break
+                matches = [r for r in tagged if r["tab"]["index"] == index]
+                if matches:
+                    row = matches[0]
+                    if row["tab"]["selected"] == index:
+                        return None
+                    points.add((row["x"], row["y"]))
+            else:
+                if any(route["page"] in r.get("owners", ()) for r in rows):
+                    return None
+                if route.get("source"):
+                    source = self.runtime_source_ref(route["source"])
+                    points = {(r["x"], r["y"]) for r in scoped if r["label"] == source}
+                    if not material and len(points) == count:
+                        # Only a shared builder with all declared instances on one row.
+                        if max(y for x, y in points) - min(y for x, y in points) <= 8:
+                            points = {sorted(points)[index]}
+                if len(points) != 1 and route.get("label"):
+                    points = {(r["x"], r["y"]) for r in scoped if r["label"] == route["label"]}
+            if len(points) == 1:
+                point = points.pop()
+                self.foreground()
+                self.adb("shell", "input", "tap", *map(str, point))
+                return point
+            if attempt < 2:
+                time.sleep(.3)
+        raise PageWaitError(["widget:" + route["page"]], screen_labels=[r["label"] for r in rows])
+
     def step(self, action):
         self.keyboard_guard_intervened = False
         self.ocr_fallback_used = False
@@ -1160,7 +1206,10 @@ class Device:
         time.sleep(.55)
         ocr_marker = None
         if target.ready_labels or target.demo_ready:
-            ocr_marker = self.wait_target(target, for_capture=True)
+            if getattr(self, "direct_tab", False):
+                ocr_marker = self.wait_target(target, for_capture=True, timeout=7)
+            else:
+                ocr_marker = self.wait_target(target, for_capture=True)
         else:
             # Old hand-authored tasks may have no page marker. They remain
             # available for manual evaluation, but a blank/loading page is not a candidate.
@@ -1197,7 +1246,7 @@ class Device:
                                   if isinstance(item, dict) and item.get("file") == other.name), None)
                     prior_markers = set(prior.get("ready_markers", ())) if isinstance(prior, dict) else set()
                     current_markers = set((*target.ready_labels, *target.demo_ready))
-                    if not prior_markers or prior_markers == current_markers:
+                    if getattr(self, "scene_mode", False) or not prior_markers or prior_markers == current_markers:
                         raise CapturePresentationError(f"与候选图 {other.stem.split('_')[0]} 高度相似",
                                                        picture_issue="duplicate", snapshot=data)
         filename = target.id + "_" + uuid.uuid4().hex[:8] + ".png"

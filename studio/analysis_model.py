@@ -237,11 +237,9 @@ def send(operation, model, messages, *, source=None, image=None, trace, fixed_ta
         if checkpoint:
             checkpoint(state)
         outbound = outbound_messages(messages)
-        text_only = finalize and (chat or final_retry)
+        text_only = finalize
         if text_only:
             outbound = final_messages(outbound, closing_instruction, direct_output=direct_output)
-        elif finalize:
-            outbound.append({"role": "user", "content": closing_instruction})
         request = {"operation": operation, "model": model, "messages": outbound}
         if route_fingerprint:
             request["route_fingerprint"] = route_fingerprint
@@ -251,8 +249,6 @@ def send(operation, model, messages, *, source=None, image=None, trace, fixed_ta
             request["direct_output"] = True
         if tools and not text_only:
             request["tools"] = tools
-        if finalize and not text_only:
-            request["tool_choice"] = "none"
         log = []
         for message in outbound:
             safe = {key: value for key, value in message.items() if key != "reasoning_content"}
@@ -297,7 +293,7 @@ def send(operation, model, messages, *, source=None, image=None, trace, fixed_ta
             except (KeyError, TypeError, ValueError):
                 keys = []
             enabled = {tool["function"]["name"] for tool in tools or ()}
-            late_read = (finalize and not late_read_used and keys
+            late_read = (finalize and not direct_output and not late_read_used and keys
                          and len(requested) <= MAX_CALLS_PER_ROUND
                          and all(call.get("id") for call in requested)
                          and len({call["id"] for call in requested}) == len(requested)
@@ -320,11 +316,11 @@ def send(operation, model, messages, *, source=None, image=None, trace, fixed_ta
                 final_prompt_added = False
                 trace("tool", "收尾需要补充源码证据", f"执行 {len(requested)} 项限定范围的只读调用")
             elif (operation == "analyze" and finalize and final_retry
-                  and requested and "deepseek" in model.lower() and not direct_output):
+                  and requested and not direct_output):
                 direct_output = True
-                trace("tool", "已切换配方收尾模式", "关闭本次收尾的深度思考与工具，沿用已收集的证据输出配方")
+                trace("tool", "已切换配方收尾模式", "精简收尾指令，沿用已收集的证据直接输出配方")
                 continue
-            elif final_retry or not request.get("tools"):
+            elif final_retry or (not finalize and not request.get("tools")) or chat:
                 if checkpoint:
                     checkpoint({**state, "step": step, "usage": model_usage[:], "terminal_tool_status": True})
                 if model_usage:

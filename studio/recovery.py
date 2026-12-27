@@ -27,11 +27,23 @@ def adb_transport_lost(message):
     return bool(ADB_TRANSPORT_CLOSED.search(message) or ADB_TRANSPORT_LOST.search(message))
 
 
+def quota_delay(message):
+    match = re.search(r"模型额度等待 (\d{1,7}) 秒", message)
+    if match and 0 < int(match[1]) <= 31 * 86400:
+        return int(match[1])
+    if "usage_limit_reached" in message.lower():
+        return 5 * 3600
+
+
 def classify(exc, stage):
     message = str(exc).strip()
     if not isinstance(exc, (ValueError, OSError, subprocess.TimeoutExpired)):
         return "unexpected", f"生产步骤意外中止（{type(exc).__name__}），请查看工作站运行日志"
 
+    if quota_delay(message):
+        return "quota", f"模型额度暂不可用，{quota_delay(message)} 秒后自动续跑"
+    if message.startswith(("模型收尾返回", "模型网关返回 tool_calls")):
+        return "plan", concise(message)
     if message.startswith("上次运行中断"):
         return "interrupted", concise(message)
     if message.startswith("应用运行异常 · "):

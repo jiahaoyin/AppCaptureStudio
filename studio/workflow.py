@@ -15,7 +15,7 @@ from pathlib import Path
 
 from .build import (FLUTTER_BUILD_COMPATIBILITY, PROBE_SIGNATURE,
                     flutter_path, identify, produce, restore, source_info)
-from . import agent, capture, preferences, recovery
+from . import agent, capture, preferences, recovery, scenes
 from .analysis_evidence import save_failure_frame, source_link
 from .capture import Device
 from .common import DATA, ROOT, read, save, sha
@@ -69,6 +69,7 @@ def init():
                   job TEXT PRIMARY KEY, attempt INTEGER NOT NULL DEFAULT 0,
                   "limit" INTEGER NOT NULL DEFAULT 0, interruptions INTEGER NOT NULL DEFAULT 0,
                   category TEXT, stage TEXT, message TEXT, retry_at TEXT)""")
+        c.execute("CREATE TABLE IF NOT EXISTS model_cooldown (channel TEXT PRIMARY KEY, until_epoch INTEGER NOT NULL)")
         c.execute("""CREATE TABLE IF NOT EXISTS job_retry_budget (
                   job TEXT NOT NULL, category TEXT NOT NULL, attempts INTEGER NOT NULL,
                   PRIMARY KEY (job, category))""")
@@ -106,8 +107,9 @@ def inputs(p):
         platform=context(p["fusion_id"],p.get("source_override",""))
         config.update(platform=platform,source=platform["source"],sdk=p.get("sdk_override") or platform["sdk"],
                       doc_text=platform["document"].get("text",""))
-        from .fusion import image_routes
-        config["image_route"]=image_routes()["active"] or {}
+        if not config.get("scene_mode"):
+            from .fusion import image_routes
+            config["image_route"]=image_routes()["active"] or {}
     source = Path(config["source"]).expanduser().resolve()
     config["source"] = str(source)
     if p["mode"] == "source":
@@ -187,6 +189,9 @@ def enqueue(batch):
             projects.append(json.loads(row[0]))
 
     def resolve(config):
+        # Freeze the policy at enqueue time. Never reinterpret historical jobs.
+        if config.get("fusion_id") and config.get("mode") == "source" and not config.get("recipe"):
+            config["scene_mode"] = True
         if config.get("mode") == "source":
             config["flutter_version"] = batch.flutter_version
         try:
@@ -403,6 +408,10 @@ def review_screenshots(job_id, decision, note="", recipe=None, *, expected_event
             raise ValueError("截图包尚未就绪")
         if decision != "reject" and not job["serial"]:
             raise ValueError("批次尚未配置采集设备")
+        if decision == "revise":
+            # Explicit operator plans carry mandatory targets.
+            config.pop("scene_mode", None)
+            config.pop("scene_policy", None)
         if recipe is not None:
             manifest = base / "bundle" / "injection_plan.json"
             if analysis and config.get("fusion_id") and manifest.is_file():
@@ -525,8 +534,9 @@ def _record_failure(job, exc):
                              (job_id, category)).fetchone()
         attempt = previous["attempts"] if previous else 0
         retry_at = None
-        if attempt < len(retry):
-            seconds = retry[attempt]
+        quota = recovery.quota_delay(str(exc)) if category == "quota" and job["operation"] == "auto" else None
+        if quota or attempt < len(retry):
+            seconds = quota or retry[attempt]
             attempt += 1
             c.execute("INSERT OR REPLACE INTO job_retry_budget VALUES (?,?,?)", (job_id, category, attempt))
             retry_at = (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat(timespec="seconds")
@@ -534,6 +544,9 @@ def _record_failure(job, exc):
         c.execute("""
             UPDATE job_recovery SET attempt=?, "limit"=?, category=?, stage=?, message=?, retry_at=? WHERE job=?
         """, (attempt, max(attempt, len(retry)), category, stage, message, retry_at, job_id))
+        if quota:
+            record_event(c, job_id, "waiting", message, stage)
+            return
         if retry_at:
             if category == "page" and seconds <= PAGE_RETRY_RESERVATION_SECONDS:
                 timing = f"{seconds} 秒后优先重试"
@@ -554,7 +567,7 @@ def _digest(value):
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
-def _capture_keys(recipe, apk_sha, media, gallery, serial, environment=None, target_revisions=None):
+def _capture_keys(recipe, apk_sha, media, gallery, serial, environment=None, target_revisions=None, policy=None):
     def encoded(value):
         return json.dumps(value, sort_keys=True, ensure_ascii=False).encode()
 
@@ -571,7 +584,11 @@ def _capture_keys(recipe, apk_sha, media, gallery, serial, environment=None, tar
     if recipe.setup_ready:
         execution.update(encoded(recipe.setup_ready))
     checks = {}
+    common = execution.copy()
     for target in recipe.targets:
+        if policy and target.id in policy["roots"]:
+            execution = common.copy()
+            execution.update(encoded(policy["roots"][target.id]))
         record = target.model_dump(exclude={"steps"})
         if not target.skip_steps_if_ready:
             record.pop("skip_steps_if_ready", None)
@@ -650,10 +667,13 @@ def _feedback_for_plan(config, base, device, target, failure, analysis, executio
     from .common import run, tool
 
     proof = evidence(config, extra_files=recipe_evidence_files({"recipe": execution_recipe}))
-    observed = device.seed_observations(proof)
+    observed = {} if getattr(failure, "scene_failure", False) else device.seed_observations(proof)
     known_labels = {label for labels in proof["screens"].values() for label in labels}
     failed_labels = getattr(failure, "screen_labels", ())
     failure_labels = sorted(known_labels.intersection(failed_labels))[:40]
+    if getattr(failure, "scene_failure", False):
+        observed["visible_labels"] = failure_labels
+        observed["verified_scenes"] = sorted(current)
     verified_prefix = []
     if target:
         for earlier in execution_recipe["targets"]:
@@ -833,8 +853,20 @@ def process(job, prepared=None):
         if not prepared:
             return
         with device_lock:
-            if not _capture_attempt(job, *prepared):
-                return
+            result = _capture_attempt(job, *prepared)
+        if not result:
+            return
+        if result == "rank":
+            mark(job["id"], "running", "正在对比实拍画面并推荐互补场景", "capture")
+            base = folder(job)
+            valid = _eligible_shots(get(job["id"]))
+            if valid:
+                try:
+                    order = scenes.rank(base, valid, prepared[4])
+                    save(base / "ranking.json", dict(order=order, files=[s["sha256"] for s in valid]))
+                except (ValueError, OSError):
+                    logger.info("Preview comparison unavailable for %s", job["id"])
+            return mark(job["id"], "review", f"已采集 {len(valid)} 张，请选 4～5 张交付", "review")
         job = get(job["id"])
         prepared = None
 
@@ -910,6 +942,8 @@ def _execution_contract(config, recipe, meta, injection, origin, policy, route_r
         "attestation_sha256": _digest(meta),
         "route_revision": route_revision, "review_revision": review.get("revision"),
     }
+    if config.get("scene_policy"):
+        contract["scene_policy"] = config["scene_policy"]
     if fallback_options:
         contract["fallback_options"] = fallback_options
     if fallback and not revising:
@@ -1124,7 +1158,8 @@ def _prepare(job):
         cached=base/"analysis.json"
         config["agent_project"] = job["project"]
         config["agent_job"] = job_id
-        config["agent_context"] = agent.production_context(job["project"], config["commit"], job=job_id)
+        config["agent_context"] = ({"guidance_id": 0} if config.get("scene_mode") or reviewing else
+                                   agent.production_context(job["project"], config["commit"], job=job_id))
         report("正在读取源码和平台产品资料", "analysis")
         if dedicated == JOINPIX_DEFINE:
             config["capture_requirements"] = (
@@ -1142,8 +1177,33 @@ def _prepare(job):
                 raise ValueError("已保存分析与本批产品文档或执行契约不一致，请先重新分析")
             report("文档、分析内容或编译规则发生变化，原分析不再适用", "analysis")
             analysis = None
+        if (config.get("scene_mode") and not reviewing and not dedicated and analysis is None
+                and not config.get("execution_contract")):
+            route_evidence = evidence(config)
+            analysis = scenes.local_analysis(config, route_evidence, _verified_path(config))
+            if analysis:
+                save(cached, analysis)
+                report("本地已找到可执行的导航，直接准备截图包", "analysis")
+        shortage = base / "local-shortfall.json"
+        if (config.get("scene_mode") and not reviewing and shortage.is_file() and analysis
+                and analysis.get("local_plan") and read(shortage)["fingerprint"] == analysis["fingerprint"]):
+            prior = config.get("execution_contract", {})
+            report("本地可用画面不足，补充数据和其他功能场景", "analysis")
+            requirements = "本地实拍不足，请优先保留可用页面，补充数据和不同功能。实拍记录：" + json.dumps(
+                read(shortage)["results"], ensure_ascii=False)
+            replacement = analyze(dict(config, source_debug_overlay=patch, capture_requirements=requirements),
+                                  base / "supplement", report)
+            analysis = dict(replacement, replanned_from=prior.get("plan_sha256"))
+            preserve_candidates(base)
+            save(cached, analysis)
         if analysis is None:
             analysis = analyze(dict(config, source_debug_overlay=patch), base, report)
+        if (config.get("scene_mode") and analysis.get("replanned_from") and not reviewing
+                and config.get("execution_contract", {}).get("recipe_origin", "").startswith("local:")
+                and analysis["replanned_from"] == config["execution_contract"].get("plan_sha256")):
+            # Only a recorded local shortfall can start a different candidate pool.
+            config.pop("execution_contract")
+            config.pop("scene_policy", None)
         elif not reviewing and guidance_id > analysis.get("guidance_id", 0) and job["operation"] == "auto":
             marker = base / "device-feedback.json"
             feedback = read(marker) if marker.is_file() else {}
@@ -1154,7 +1214,7 @@ def _prepare(job):
                 # device evidence before that change can classify it as stale.
                 analysis = _apply_pending_repair(config, base, analysis, analyze, report)
             else:
-                report("正在把应用对话中的生产要求纳入配方", "analysis")
+                report("正在核对历史批次中的生产要求", "analysis")
                 executed = config.get("execution_contract")
                 reference = config["recipe"] if executed else analysis["recipe"]
                 prior_injection = read(bundle / "injection_plan.json")["decision"] if executed else analysis["injection"]
@@ -1204,6 +1264,11 @@ def _prepare(job):
                     analysis = {**revised, "screenshot_review_revision": review["revision"]}
                     save(cached, analysis)
                     recipe_config, injection = analysis["recipe"], analysis["injection"]
+        elif analysis.get("local_plan"):
+            origin, policy = "local:" + analysis["local_plan"], "local"
+            recipe_config, injection = analysis["recipe"], analysis["injection"]
+            route_revision = analysis["fingerprint"]
+            using_verified_recipe = analysis["local_plan"] == "verified"
         elif not guidance_id and dedicated == PAWPAL_DEFINE:
             origin, policy = "dedicated:pawpal", "dedicated"
             from .pawpal_recipe import capture_recipe
@@ -1243,7 +1308,7 @@ def _prepare(job):
                              "reason": "截图专用启动跳过首启浮层，复用本批票根原图。"}
             pending_path = base / "device-feedback.json"
             pending = read(pending_path) if pending_path.is_file() else {}
-            verified_path = None if guidance_id else _verified_path(config)
+            verified_path = None if guidance_id or analysis.get("replanned_from") else _verified_path(config)
             route_revision = hashlib.sha256(json.dumps(
                 [config["commit"], CAPTURE_EXECUTOR_VERSION, PROBE_SIGNATURE, FLUTTER_BUILD_COMPATIBILITY, patch.signature if patch else None,
                  sha(verified_path) if verified_path else None, guidance_id, document_sha,
@@ -1341,6 +1406,14 @@ def _prepare(job):
             if repair_obsolete_page_markers(config, bound_recipe):
                 report("已将个人中心旧昵称断言替换为源码中的固定入口", "analysis")
         recipe_config = bound_recipe.model_dump()
+        if config.get("scene_mode"):
+            scene_policy = scenes.policy(bound_recipe, (route_evidence or {}).get("navigation_evidence", {}), analysis)
+            if config.get("scene_policy"):
+                scene_policy["core"] = config["scene_policy"]["core"]
+                if fallback and fallback["from_target"] in scene_policy["core"]:
+                    scene_policy["core"] = [fallback["to_target"] if key == fallback["from_target"] else key
+                                            for key in scene_policy["core"]]
+            config["scene_policy"] = scene_policy
         # Check before expensive generation, not just at delivery. Manual changes
         # are accepted only through one explicit review revision.
         previous = config.get("execution_contract", {})
@@ -1363,6 +1436,10 @@ def _prepare(job):
             if len(used) < len(resources):
                 injection = {**injection, "resources": used}
                 report(f"已跳过 {len(resources) - len(used)} 张执行配方未引用的相册演示图", "resources")
+        if (config.get("scene_mode") and "image_route" not in config
+                and any(r.get("kind") == "illustration" for r in injection.get("resources", []))):
+            from .fusion import image_routes
+            config["image_route"] = image_routes()["active"] or {}
         seeds = materialize(injection, Path(config["source"]), config["commit"], base / "generated",
                             config.get("image_route"), image_history=base.parent)
         for receipt in seeds["manifest"]["images"]:
@@ -1467,6 +1544,7 @@ def _capture_attempt(job, config, recipe, meta, media, analysis, patch, route_re
     dedicated_avd = preferences.current()["dedicated_capture_avd"].strip()
     revision = config.get("screenshot_review", {}).get("revision")
     eligible = len(recipe.targets)
+    scene_policy = config.get("scene_policy")
     device_path = base / "device.json"
     report("正在连接所选设备", "device")
     transport_events = [event for event in job_events(job_id) if event["stage"] in {"device", "capture"}] if serial.startswith("avd:") else []
@@ -1506,7 +1584,7 @@ def _capture_attempt(job, config, recipe, meta, media, analysis, patch, route_re
             previous.get("serial") != serial or previous.get("environment") != environment):
         raise ValueError("原采集设备或渲染环境已变化，单页补拍已停止，请整组重新采集")
     checkpoints = _capture_keys(recipe, meta["sha256"], config.get("media", {}),
-                                config.get("gallery", []), serial, environment, config.get("capture_revisions"))
+                                config.get("gallery", []), serial, environment, config.get("capture_revisions"), config.get("scene_policy"))
     current = _checked_candidates(base, recipe, checkpoints, operation == "auto", revision=revision)
     if config.get("mode") == "source" and config.get("execution_contract"):
         current = {key: shot for key, shot in current.items()
@@ -1517,9 +1595,17 @@ def _capture_attempt(job, config, recipe, meta, media, analysis, patch, route_re
         save(base/"candidates.json", verified)
     save(device_path, dict(target=job["serial"], serial=serial, software_rendering=software,
                            environment=environment))
-    if operation == "auto" and 4 <= len(current) == eligible:
+    if operation == "auto" and scene_policy and (len(current) == eligible or
+            (len(current) >= 5 and analysis.get("local_plan") == "tabs")):
+        selected = scenes.choose(scene_policy, verified)
+        if scenes.valid_selection(scene_policy, checkpoints, selected):
+            if len(current) > 5:
+                return "rank"
+            return mark(job_id, "review", f"已恢复 {len(current)} 张有效实拍，请选 4～5 张交付", "review")
+    if operation == "auto" and 4 <= len(current) == eligible and not scene_policy:
         return mark(job_id, "review", f"已恢复 {len(current)} 张校验通过的截图，请审核", "review")
     device = Device(serial,meta)
+    device.scene_mode = bool(scene_policy)
     device.capture_tab_labels = config.get("capture_tab_labels") or {}
     device.capture_emulator_permissions = (
         operation == "auto" and config.get("mode") == "source" and meta.get("probe") == 1
@@ -1543,13 +1629,15 @@ def _capture_attempt(job, config, recipe, meta, media, analysis, patch, route_re
             try:
                 check_cancelled(job_id)
                 install_options = {"startup_receipt": startup_receipt} if startup_receipt is not None else {}
-                if (attempt == 0 and operation == "auto" and startup_receipt and analysis
+                if (attempt == 0 and operation == "auto" and startup_receipt and analysis and not scene_policy
                         and not revision and not config.get("gallery") and not config.get("rebuild")):
                     resume = _resume_capture_repair(base, config, recipe, device, apk, analysis, environment, current)
                     if resume is not None:
                         install_options["resume"] = resume
-                _capture_targets(job, config, base, recipe, device, apk, media, analysis, current, checkpoints, serial, report,
-                                 **install_options)
+                result = _capture_targets(job, config, base, recipe, device, apk, media, analysis, current,
+                                          checkpoints, serial, report, **install_options)
+                if result == "rank":
+                    return "rank"
                 break
             except capture.PageWaitError as exc:
                 if (operation != "auto" or config.get("mode") != "source" or not analysis or welcome_recovered
@@ -1564,6 +1652,14 @@ def _capture_attempt(job, config, recipe, meta, media, analysis, patch, route_re
                     raise
                 report(f"{exc}。正在切回目标应用并恢复已验截图（{attempt + 1}/2）", "device")
     except (capture.PageWaitError, PickerError) as exc:
+        if (scene_policy and operation == "auto" and analysis.get("local_plan") and not revision
+                and isinstance(exc, capture.PageWaitError) and device.foreground_package() == meta["package"]):
+            if device.first_launch_terms():
+                raise ValueError(capture.FIRST_LAUNCH_TERMS) from exc
+            results = {"passed": list(current), "unavailable": [t.title for t in recipe.targets if t.id not in current],
+                       "failed_at": getattr(exc, "target", None), "missing": list(exc.missing)}
+            save(base / "local-shortfall.json", {"fingerprint": analysis["fingerprint"], "results": results})
+            return True
         snapshot = None
         observed_package = exc.foreground if isinstance(exc, PickerError) else None
         try:
@@ -1571,8 +1667,11 @@ def _capture_attempt(job, config, recipe, meta, media, analysis, patch, route_re
             app_permission = (observed_package in capture.PERMISSION_CONTROLLERS
                               and device.permission_request_owner(observed_package) == meta["package"])
             if observed_package == meta["package"] or app_permission:
-                snapshot = getattr(exc, "snapshot", None) or device.adb("exec-out", "screencap", "-p", timeout=8)
-                exc.frame = save_failure_frame(base, snapshot)
+                snapshot = getattr(exc, "snapshot", None)
+                if not snapshot and not getattr(exc, "scene_failure", False):
+                    snapshot = device.adb("exec-out", "screencap", "-p", timeout=8)
+                if snapshot:
+                    exc.frame = save_failure_frame(base, snapshot)
         except (OSError, ValueError) as frame_error:
             logger.info("Failure screenshot unavailable for %s: %s", job_id, type(frame_error).__name__)
         if isinstance(exc, capture.PageWaitError):
@@ -1693,6 +1792,10 @@ def _capture_attempt(job, config, recipe, meta, media, analysis, patch, route_re
             report(f"「{target.title}」画面未通过，已锁定备用路线并保留已验截图", "capture")
             return True
         escalation = base / "live-repair.json"
+        if scene_policy and (repeated or (feedback.get("applied_fingerprint") and
+                                         feedback["applied_fingerprint"] == analysis["fingerprint"])):
+            exc.repair_exhausted = True
+            raise
         if (analysis and not special_recipe and operation == "auto" and config.get("mode") == "source"
                 and isinstance(exc, capture.PageWaitError) and (exhausted or repeated)
                 and (not escalation.is_file() or read(escalation).get("route_revision") != route_revision)):
@@ -2022,9 +2125,37 @@ def _capture_targets(job, config, base, recipe, device, apk, media, analysis, cu
         (index for index, target in enumerate(recipe.targets, 1)
          if target.id not in current), default=0)
     start, resume_step = resume or (0, 0)
+    policy = config.get("scene_policy")
+    roots = (policy or {}).get("roots", {})
+    failures = {}
+    last_error = None
+    blocked = False
+    if policy:
+        # Replay only the dependency groups containing missing/retaken shots.
+        needed = set()
+        for pos in range(pending, 0, -1):
+            item = recipe.targets[pos-1]
+            if (item.id == retake_id if retake_id else item.id not in current):
+                needed.add(pos)
+            if pos in needed and item.id not in roots and pos > 1:
+                needed.add(pos-1)
+        save(base / "scene-report.json", {"failures": failures})
     for target_index, target in enumerate(recipe.targets[start:], start + 1):
         if target_index > pending or (not replay and target_index != retake):
             continue
+        route = roots.get(target.id)
+        if policy:
+            if target_index not in needed:
+                continue
+            if route:
+                blocked = False
+            if blocked:
+                failures[target.id] = "前置页面不可用"
+                continue
+            if (not retake_id and len(current) >= 5 and analysis.get("local_plan") == "tabs"
+                    and scenes.valid_selection(policy, checkpoints, scenes.choose(policy, list(current.values())))):
+                break
+            device.direct_tab = bool(route and "page" in route)
         restoring = (operation == "auto" and target.id in current) or (retake is not None and target_index < retake)
         action_text = "重放拍摄路线" if retake is not None else "恢复导航并保留已验截图"
         if not restoring:
@@ -2033,7 +2164,20 @@ def _capture_targets(job, config, base, recipe, device, apk, media, analysis, cu
         previous_action = None
         try:
             run_steps = replay
-            if replay and target.steps and target.skip_steps_if_ready and target.ready_labels:
+            if route and replay and "entry" in route:
+                try:
+                    device.wait_page(route["entry"], excludes=recipe.entry_excludes, timeout=2)
+                except capture.PageWaitError:
+                    device.foreground()
+                    report(f"{target.title} · 从已核验的业务入口恢复", "capture")
+                    device.launch(apk)
+                    device.wait_page(route["entry"], excludes=recipe.entry_excludes, timeout=10)
+            elif route and replay:
+                point = device.select_tab(route)
+                previous_action = {"kind": "tap", "label": route.get("label") or route["page"], "index": 1}
+                report(f"{target.title} · " + ("切换主 Tab" if point else "已在目标 Tab"), "capture")
+                run_steps = False
+            if run_steps and target.steps and target.skip_steps_if_ready and target.ready_labels:
                 try:
                     if target.demo_ready:
                         device.wait_target(target, timeout=3)
@@ -2076,7 +2220,27 @@ def _capture_targets(job, config, base, recipe, device, apk, media, analysis, cu
             exc.previous_action = previous_action
             if not restoring and not getattr(exc, "action", None):
                 exc.capture_failed = True
-            raise
+            if (not policy or retake_id or isinstance(exc, PickerError)
+                    or capture.Device.startup_blocker(exc.screen_labels)):
+                raise
+            # Never skip over a transport/foreground issue or a failed permission boundary.
+            device.foreground()
+            # Save the failing frame before moving on. A later successful page
+            # is not evidence for repairing this target.
+            if not analysis.get("local_plan") and not getattr(exc, "snapshot", None):
+                try:
+                    frame = device.adb("exec-out", "screencap", "-p", timeout=8)
+                    if device.foreground_package() == device.package:
+                        exc.snapshot = frame
+                except (OSError, ValueError):
+                    pass
+            exc.scene_failure = True
+            last_error = exc
+            failures[target.id] = agent.redact(str(exc))[:220]
+            save(base / "scene-report.json", {"failures": failures})
+            report(f"{target.title} · 暂不可用，继续其他独立页面", "capture")
+            blocked = getattr(exc, "picture_issue", None) != "duplicate"
+            continue
         shot["serial"] = serial
         shot["checkpoint"] = checkpoints[target.id]
         if revision := config.get("screenshot_review", {}).get("revision"):
@@ -2084,6 +2248,16 @@ def _capture_targets(job, config, base, recipe, device, apk, media, analysis, cu
         current[target.id] = shot
         save(base/"candidates.json", [current[t.id] for t in recipe.targets if t.id in current])
         report(f"已保存 {target.title} · {shot['width']} × {shot['height']}")
+    if policy:
+        save(base / "scene-report.json", {"failures": failures})
+        selected = scenes.choose(policy, list(current.values()))
+        if scenes.valid_selection(policy, checkpoints, selected):
+            if len(current) > 5:
+                return "rank"
+            return mark(job_id, "review", f"已有 {len(current)} 张可用实拍，请选 4～5 张交付", "review")
+        if last_error:
+            raise last_error
+        return mark(job_id, "attention", f"已保留 {len(current)} 张，需补足四张不同画面并覆盖核心功能", "capture")
     complete = set(current) == {target.id for target in recipe.targets}
     mark(job_id,"review" if complete else "attention",f"已采集 {len(current)}/{len(recipe.targets)} 个功能页面",
          "review" if complete else "capture")
@@ -2303,7 +2477,7 @@ def _eligible_shots(job, *, archived=False):
             or environment.get("injection_sha256") != contract["injection_sha256"]):
         raise ValueError("采集设备或执行环境已变化，请重新采集")
     keys = _capture_keys(recipe, meta["sha256"], config.get("media", {}), config.get("gallery", []),
-                         serial, environment, config.get("capture_revisions"))
+                         serial, environment, config.get("capture_revisions"), config.get("scene_policy"))
     targets = {t.id: t for t in recipe.targets}
     seen = set()
     eligible = []
@@ -2328,7 +2502,10 @@ def _eligible_shots(job, *, archived=False):
             raise ValueError("同一目标出现多个当前候选，请重新采集")
         seen.add(target.id)
         eligible.append(shot)
-    if archived and (len(eligible) != len(rows) or seen != set(targets)):
+    if archived and (len(eligible) != len(rows)
+                     or not scenes.valid_selection(contract.get("scene_policy"), targets, eligible)
+                     or (contract.get("scene_policy") and
+                         manifest.get("required_targets") != [s["target"] for s in eligible])):
         raise ValueError("已归档图未完整覆盖本批目标")
     return eligible
 
@@ -2365,11 +2542,15 @@ def deliver(job_id, selected):
         targets = delivery_targets(job)
         current = delivery_candidates(job)
         items = {s["file"]: s for s in current}
-        if (not isinstance(selected, (list, tuple)) or not all(isinstance(name, str) for name in selected)
-                or len(targets) not in (4, 5) or len(selected) != len(targets) or len(set(selected)) != len(targets)
-                or set(selected) != set(items) or {s["target"] for s in current} != set(targets)
-                or len({s["sha256"] for s in current}) != len(targets)):
+        policy = config.get("execution_contract", {}).get("scene_policy")
+        if (not isinstance(selected, (list, tuple))
+                or not all(isinstance(name, str) and name in items for name in selected)
+                or not scenes.valid_selection(policy, targets, [items[name] for name in selected])):
+            if policy:
+                raise ValueError("请选取本批 4～5 张不同的已验实拍图，且覆盖核心功能")
             raise ValueError("须选齐本批全部目标，每页一张本轮设备验收通过的不同截图，旧图和缺页不能归档")
+        if policy:
+            targets = [items[name]["target"] for name in selected]
         final = base / "delivery"
         archive = base / "store-assets.zip"
         if job["state"] == "delivered":

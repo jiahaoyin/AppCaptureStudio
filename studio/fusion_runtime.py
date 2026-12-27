@@ -1,4 +1,8 @@
 """Runs in the local LogoGen interpreter so credentials stay with their owner."""
+from datetime import datetime
+from email.utils import parsedate_to_datetime
+import math
+import time
 import hashlib
 import json
 import re
@@ -82,6 +86,49 @@ def illustration_error(exc):
     if type(exc).__name__ in {"UnidentifiedImageError", "ImageDecodeError"}:
         return "生图渠道返回的图片无法解码"
     return f"生图渠道调用失败（{type(exc).__name__}）"
+
+
+def quota_error(response):
+    """Only pass a duration across the owner boundary, never an upstream error body."""
+    if response.status_code != 429:
+        return
+    try:
+        data = response.json()
+    except (ValueError, AttributeError):
+        data = {}
+    error = data.get("error", data) if isinstance(data, dict) else {}
+    if not isinstance(error, dict):
+        error = {"message": str(error)}
+    code = str(error.get("code") or error.get("type") or "").lower()
+    if code in {"insufficient_quota", "billing_hard_limit_reached"}:
+        raise ValueError("平台模型计费余额不足，请核对渠道")
+    message = str(error.get("message", ""))
+    limited = code in {"usage_limit_reached", "usage_limit_exceeded", "quota_window_exceeded"} or re.search(
+        r"usage limit|5[- ]?hour|五小时|5\s*小时|额度.*刷新", message, re.I)
+    headers = getattr(response, "headers", {})
+    retry = headers.get("retry-after") or headers.get("Retry-After")
+    reset = (error.get("resets_at") or error.get("reset_at") or headers.get("x-ratelimit-reset")
+             or (headers.get("x-codex-primary-reset-at") if limited else None))
+    seconds = []
+    for value, absolute in ((retry, False), (error.get("resets_in_seconds"), False),
+                            (error.get("retry_after"), False), (reset, True)):
+        if not value:
+            continue
+        try:
+            delay = float(value)
+            if absolute:
+                delay = (delay / 1000 if delay > 1e12 else delay) - time.time()
+        except (ValueError, TypeError):
+            try:
+                when = datetime.fromisoformat(str(value).replace("Z", "+00:00")) if absolute else parsedate_to_datetime(str(value))
+                delay = when.timestamp() - time.time()
+            except (TypeError, ValueError, OverflowError, OSError):
+                continue
+        if math.isfinite(delay) and 0 < delay <= 31 * 86400:
+            seconds.append(math.ceil(delay))
+    if limited or seconds:
+        delay = max(seconds, default=5 * 3600)
+        raise ValueError(f"模型额度等待 {delay} 秒")
 
 
 def execute(request):
@@ -176,6 +223,9 @@ def execute(request):
             raise ValueError("生图渠道请求超时") from None
         except httpx.ConnectError:
             raise ValueError("生图渠道连接失败") from None
+        except httpx.HTTPStatusError as exc:
+            quota_error(exc.response)
+            raise ValueError(illustration_error(exc)) from None
         except (RuntimeError, httpx.RequestError, OSError, ValueError) as exc:
             raise ValueError(illustration_error(exc)) from None
         try:
@@ -208,7 +258,7 @@ def execute(request):
     body = {
         'model': route['model'],
         'messages': messages,
-        'max_tokens': ANALYSIS_MAX_TOKENS,
+        'max_tokens': 512 if request['operation'] == 'rank_scenes' else ANALYSIS_MAX_TOKENS,
         'reasoning_effort': ANALYSIS_REASONING_EFFORT,
         'stream': False,
     }
@@ -245,6 +295,9 @@ def execute(request):
                         stream.read()
                         result = stream.json()
                 elif stream.status_code not in (406, 415):
+                    if stream.status_code == 429:
+                        stream.read()
+                        quota_error(stream)
                     raise ValueError(f'平台模型 HTTP {stream.status_code}，请核对平台渠道配置')
         except (httpx.ConnectError, httpx.ConnectTimeout):
             if stream_started:
@@ -261,7 +314,7 @@ def execute(request):
         except httpx.RequestError as exc:
             raise ValueError('模型请求未收到完整响应：'+type(exc).__name__) from None
         if r.status_code == 200: break
-        if i == 0 and r.status_code == 429: continue
+        quota_error(r)
         raise ValueError(f'平台模型 HTTP {r.status_code}，请核对平台渠道配置')
     if result is None:
         result = r.json()
@@ -282,13 +335,14 @@ def execute(request):
         assistant = {key: message[key] for key in ("content", "reasoning_content", "tool_calls") if key in message}
         if tools and calls and request.get("tool_choice") != "none":
             return {"tool_message": {"role": "assistant", **assistant}, "finish_reason": finish_reason, "usage": usage}
-        if not calls and not chat and content:
+        if not chat and content and (not calls or not tools):
             try:
                 parsed = json_object(content)
             except json.JSONDecodeError:
                 pass
             else:
-                if isinstance(parsed, dict) and {"profile", "recipe", "injection"} <= parsed.keys():
+                if isinstance(parsed, dict) and ({"profile", "recipe", "injection"} <= parsed.keys()
+                                                or isinstance(parsed.get("recipe_patch"), dict)):
                     return {**completion, "result": parsed, "recovered_json": True}
         return {"tool_calls_pending": True, "returned_tool_message": {"role": "assistant", **assistant} if calls else None,
                 "finish_reason": finish_reason, "usage": usage, "has_text": bool(content)}
