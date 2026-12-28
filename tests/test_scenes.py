@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 from PIL import Image, ImageDraw
 
-from studio import capture, capture_experience, fusion, fusion_runtime, planning, scenes, server, workflow as flow
+from studio import capture, capture_experience, fusion, planning, scenes, server, workflow as flow
 from studio.common import read, save, sha
 from studio.models import Batch, ManualRecipe
 
@@ -32,20 +32,6 @@ NAMES = ("Explore", "Collections", "Editor", "Statistics", "Results", "Journal",
 
 
 class SceneRules(unittest.TestCase):
-    def test_quota_wire_preserves_only_retry_information(self):
-        response = Mock(status_code=429, headers={"Retry-After": "91"})
-        response.json.return_value = {"error": {"message": "sensitive", "type": "usage_limit_reached"}}
-        with self.assertRaisesRegex(ValueError, "^模型额度等待 91 秒$"):
-            fusion_runtime.quota_error(response)
-        response.headers = {}
-        with self.assertRaisesRegex(ValueError, "^模型额度等待 18000 秒$"):
-            fusion_runtime.quota_error(response)
-        response.json.return_value = {"error": {"code": "rate_limit_exceeded"}}
-        self.assertIsNone(fusion_runtime.quota_error(response))
-        response.json.return_value = {"error": {"code": "insufficient_quota"}}
-        with self.assertRaisesRegex(ValueError, "计费"):
-            fusion_runtime.quota_error(response)
-
     def test_direct_tab_uses_live_identity_even_when_labels_match_or_order_is_rtl(self):
         device = capture.Device.__new__(capture.Device)
         device.adb = Mock()
@@ -181,19 +167,18 @@ class ScenePipeline(unittest.TestCase):
                         title=target.title, evidence=target.evidence, device_verified=True)
         self.device.photograph.side_effect = photograph
 
-    def test_channel_cooldown_survives_restart_and_does_not_block_other_models(self):
+    def test_one_failed_request_does_not_defer_others_on_the_same_route(self):
         request = dict(operation="analyze", route_fingerprint="fixture", model="text")
-        with patch.object(fusion, "_owner_request", side_effect=[ValueError("模型额度等待 88 秒"), {}, {}]) as send:
-            with self.assertRaisesRegex(ValueError, "额度等待"):
+        error = Mock(returncode=0, stdout=json.dumps({"ok": False, "message": "平台模型 HTTP 429"}))
+        ok = Mock(returncode=0, stdout=json.dumps({"ok": True, "data": {"result": "ok"}}))
+        with patch.object(Path, "is_file", return_value=True), \
+                patch.object(fusion.subprocess, "run", side_effect=[error, ok]) as send:
+            with self.assertRaisesRegex(ValueError, "HTTP 429"):
                 fusion.owner_call(request)
-            flow.init()
-            with self.assertRaisesRegex(ValueError, "额度等待"):
-                fusion.owner_call(dict(request, operation="rank_scenes"))
-            send.assert_called_once()
-            self.assertEqual(fusion.owner_call(dict(request, model="other")), {})
-            with flow.db() as conn:
-                conn.execute("UPDATE model_cooldown SET until_epoch=0")
-            self.assertEqual(fusion.owner_call(request), {})
+            self.assertEqual(fusion.owner_call(request), {"result": "ok"})
+            self.assertEqual(send.call_count, 2)
+        with flow.db() as conn:
+            self.assertIsNone(conn.execute("SELECT 1 FROM sqlite_master WHERE name='model_cooldown'").fetchone())
 
     def test_real_git_to_selected_archive_and_mock_handoff(self):
         flow.process(self.job)
@@ -236,13 +221,14 @@ class ScenePipeline(unittest.TestCase):
         self.assertEqual(len(detail["shots"]), 6)
         self.assertTrue(detail["delivery_eligible"])
 
-    def test_shortfall_goes_to_supplement_once_and_quota_preserves_progress(self):
+    def test_supplement_preserves_progress_across_network_retry(self):
         self.bad.update({"tab-3", "tab-4"})
-        self.analyze.side_effect = ValueError("模型额度等待 50 秒")
-        with self.assertRaisesRegex(ValueError, "额度等待") as ctx:
+        self.analyze.side_effect = ValueError("平台模型 HTTP 429")
+        with self.assertRaisesRegex(ValueError, "HTTP 429") as ctx:
             flow.process(self.job)
         flow._record_failure(self.job, ctx.exception)
         self.assertEqual(flow.get(self.key)["state"], "waiting")
+        self.assertEqual(flow.recovery_status(self.key)["category"], "network")
         self.analyze.assert_called_once()
         self.assertEqual(len(flow.shots(self.base)), 3)
         self.assertEqual(read(self.base / "local-shortfall.json")["results"]["passed"], ["tab-0", "tab-2", "tab-5"])

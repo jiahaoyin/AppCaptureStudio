@@ -242,6 +242,24 @@ class AnalysisEvidenceTests(TestCase):
             self.assertNotEqual(first["fingerprint"], revised["fingerprint"])
             source.return_value.call.assert_called_once()
 
+    def test_api_rate_limits_are_reported_as_http_errors_for_stream_and_post(self):
+        route = {"model": "fixture", "api_key": "test-key", "api_base": "https://example.invalid"}
+        modules = {
+            "core.api_urls": SimpleNamespace(chat_completions_url=lambda base: base),
+            "web.core.text_apis": SimpleNamespace(effective_text_api=lambda key: route),
+        }
+        request = {"operation": "analyze", "model": "fixture", "messages": []}
+        with patch.dict(sys.modules, modules):
+            for code, expected in (("usage_limit_reached", "平台模型 HTTP 429"), ("rate_limit_exceeded", "平台模型 HTTP 429"),
+                                   ("insufficient_quota", "计费余额不足")):
+                response = httpx.Response(429, json={"error": {"code": code, "message": "sensitive"}})
+                with self.subTest(code=code), patch.object(httpx, "post", return_value=response), \
+                        patch.object(httpx, "stream", return_value=nullcontext(response)):
+                    for streaming in (False, True):
+                        with self.assertRaisesRegex(ValueError, expected) as raised:
+                            fusion_runtime.execute(dict(request, stream_reply=streaming))
+                        self.assertNotIn("sensitive", str(raised.exception))
+
     def test_runtime_treats_tool_status_without_calls_as_incomplete(self):
         route = {"model": "fixture", "api_key": "test-key", "api_base": "https://example.invalid"}
         modules = {

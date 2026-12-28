@@ -457,17 +457,14 @@ function progressPanel(j) {
   const { recovery, feishu } = j;
   const message = j.note || current?.message || recovery?.message || "";
   const diagnosis = recovery && ["failed", "attention", "waiting"].includes(j.state)
-    ? recovery.category === "quota" ? "等待模型额度恢复 · 已保存进度" :
-      [stageName(recovery?.stage || current?.stage), recovery?.category,
+    ? [stageName(recovery?.stage || current?.stage), recovery?.category,
        recovery?.limit ? `自动重试 ${recovery.attempt} / ${recovery.limit}` : ""].filter(Boolean).join(" · ")
     : "";
   const startupIssue = ["attention", "failed"].includes(j.state) && j.startup_issue &&
     !message?.includes(j.startup_issue) ? j.startup_issue : null;
   const retry =
     j.state === "waiting" && recovery?.retry_at
-      ? recovery.category === "quota"
-        ? `<div class="actions recovery-actions"><small>计划于 ${esc(jobTime(recovery.retry_at))} 自动续跑，其他任务可继续执行。</small></div>`
-        : `<div class="actions recovery-actions"><small>最早 ${esc(jobTime(recovery.retry_at))} 继续</small>${button("op:auto", "立即重试")}</div>`
+      ? `<div class="actions recovery-actions"><small>最早 ${esc(jobTime(recovery.retry_at))} 继续</small>${button("op:auto", "立即重试")}</div>`
       : "";
   const retryable = ["failed", "cancelled", "attention"].includes(j.state);
   const missing = j.state === "attention" && j.built && j.serial && j.device ? reviewState(j).missing : [];

@@ -69,7 +69,6 @@ def init():
                   job TEXT PRIMARY KEY, attempt INTEGER NOT NULL DEFAULT 0,
                   "limit" INTEGER NOT NULL DEFAULT 0, interruptions INTEGER NOT NULL DEFAULT 0,
                   category TEXT, stage TEXT, message TEXT, retry_at TEXT)""")
-        c.execute("CREATE TABLE IF NOT EXISTS model_cooldown (channel TEXT PRIMARY KEY, until_epoch INTEGER NOT NULL)")
         c.execute("""CREATE TABLE IF NOT EXISTS job_retry_budget (
                   job TEXT NOT NULL, category TEXT NOT NULL, attempts INTEGER NOT NULL,
                   PRIMARY KEY (job, category))""")
@@ -81,6 +80,16 @@ def init():
                   SELECT job, category, attempt FROM job_recovery WHERE category IS NOT NULL AND attempt > 0""")
         agent.init(c)
         agent.interrupt(c)
+        # Older builds delayed these jobs even when the API was available.
+        # Keep their checkpoints, interruption count and other retry budgets.
+        outdated = c.execute("""
+            SELECT r.job, r.stage FROM job_recovery r JOIN jobs j ON j.id=r.job
+            WHERE r.category='quota' AND j.state='waiting' AND j.operation='auto'
+        """).fetchall()
+        for row in outdated:
+            c.execute("""UPDATE job_recovery SET category=NULL, attempt=0, "limit"=0,
+                         message=NULL, retry_at=NULL WHERE job=?""", (row["job"],))
+            record_event(c, row["job"], "queued", "已恢复排队，将从已保存的进度继续", row["stage"])
         for row in c.execute("SELECT id FROM jobs WHERE state='cancelling'").fetchall():
             _finish_cancellation(c, row["id"])
         interrupted = c.execute("""
@@ -534,9 +543,8 @@ def _record_failure(job, exc):
                              (job_id, category)).fetchone()
         attempt = previous["attempts"] if previous else 0
         retry_at = None
-        quota = recovery.quota_delay(str(exc)) if category == "quota" and job["operation"] == "auto" else None
-        if quota or attempt < len(retry):
-            seconds = quota or retry[attempt]
+        if attempt < len(retry):
+            seconds = retry[attempt]
             attempt += 1
             c.execute("INSERT OR REPLACE INTO job_retry_budget VALUES (?,?,?)", (job_id, category, attempt))
             retry_at = (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat(timespec="seconds")
@@ -544,9 +552,6 @@ def _record_failure(job, exc):
         c.execute("""
             UPDATE job_recovery SET attempt=?, "limit"=?, category=?, stage=?, message=?, retry_at=? WHERE job=?
         """, (attempt, max(attempt, len(retry)), category, stage, message, retry_at, job_id))
-        if quota:
-            record_event(c, job_id, "waiting", message, stage)
-            return
         if retry_at:
             if category == "page" and seconds <= PAGE_RETRY_RESERVATION_SECONDS:
                 timing = f"{seconds} 秒后优先重试"

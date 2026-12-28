@@ -173,29 +173,49 @@ class ProductionRecoveryTests(unittest.TestCase):
         with flow.db() as conn:
             conn.execute("UPDATE job_recovery SET retry_at=? WHERE job=?", ("2000-01-01T00:00:00+00:00", key))
 
-    def test_quota_resumes_after_restart_without_reserving_the_queue_or_exhausting_budget(self):
+    def test_http_429_uses_the_normal_bounded_network_budget(self):
         self.enqueue("limited")
-        self.enqueue("local")
-        for i in range(5):
+        self.enqueue("other")
+        job = flow._claim_next()
+        for number, seconds in enumerate(recovery.DELAYS["network"], 1):
             flow.mark("limited", "running", "分析", "analysis")
-            flow._record_failure(flow.get("limited"), ValueError("usage_limit_reached"))
+            flow._record_failure(job, ValueError("平台模型 HTTP 429"))
             status = flow.recovery_status("limited")
-            self.assertEqual(status["category"], "quota")
+            self.assertEqual((status["category"], status["attempt"]), ("network", number))
             delay = datetime.fromisoformat(status["retry_at"]) - datetime.fromisoformat(flow.now())
-            self.assertAlmostEqual(delay.total_seconds(), 18000, delta=3)
+            self.assertAlmostEqual(delay.total_seconds(), seconds, delta=3)
             flow.init()
-            if i == 0:
-                self.assertEqual(flow._claim_next()["id"], "local")
-                flow.mark("local", "review", "已采集", "review")
+            if number == 1:
+                self.assertEqual(flow._claim_next()["id"], "other")
+                flow.mark("other", "review", "已采集", "review")
             self.assertIsNone(flow._claim_next())
             self.make_due("limited")
-            self.assertEqual(flow._claim_next()["id"], "limited")
-        flow._record_failure(flow.get("limited"), ValueError("模型额度等待 67 秒"))
-        status = flow.recovery_status("limited")
-        delay = datetime.fromisoformat(status["retry_at"]) - datetime.fromisoformat(flow.now())
-        self.assertAlmostEqual(delay.total_seconds(), 67, delta=3)
-        flow.cancel("limited")
+            job = flow._claim_next()
+            self.assertEqual(job["id"], "limited")
+        flow._record_failure(job, ValueError("平台模型 HTTP 429"))
+        self.assertIsNone(flow.recovery_status("limited")["retry_at"])
+        self.assertEqual(flow.get("limited")["state"], "failed")
+
+    def test_upgrade_releases_only_obsolete_automatic_waits(self):
+        for key in ("legacy", "cancelled", "network"):
+            self.enqueue(key)
+        with flow.db() as conn:
+            for key, state, kind in (("legacy", "waiting", "quota"), ("cancelled", "cancelled", "quota"),
+                                     ("network", "waiting", "network")):
+                flow.record_event(conn, key, state, "fixture", "analysis")
+                conn.execute("""INSERT INTO job_recovery(job, category, stage, retry_at, interruptions)
+                                VALUES (?, ?, 'analysis', '2099-01-01T00:00:00+00:00', 1)""", (key, kind))
+        flow.init()
+        flow.init()
+        self.assertEqual(flow.get("legacy")["state"], "queued")
+        self.assertIsNone(flow.recovery_status("legacy"))
+        self.assertEqual(flow.get("cancelled")["state"], "cancelled")
+        self.assertEqual(flow.get("network")["state"], "waiting")
+        self.assertEqual(flow.recovery_status("network")["retry_at"], "2099-01-01T00:00:00+00:00")
+        self.assertEqual(flow._claim_next()["id"], "legacy")
         self.assertIsNone(flow._claim_next())
+        with flow.db() as conn:
+            self.assertEqual(conn.execute("SELECT interruptions FROM job_recovery WHERE job='legacy'").fetchone()[0], 1)
 
     def test_cancelled_queue_and_backoff_survive_restart(self):
         self.enqueue("queued")

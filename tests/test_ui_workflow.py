@@ -328,10 +328,10 @@ class CaptureUITest(unittest.TestCase):
         expect(page.locator(".archive-status")).to_contain_text("平台离线")
         self.assertEqual(self.posts[-1][1]["files"], self.job["recommended"])
 
-    def test_quota_wait_and_removed_conversation(self):
-        self.job.update(state="waiting", recovery={"category": "quota", "stage": "analysis",
-                        "retry_at": "2026-12-27T07:00:00+00:00"}, note="等待额度")
+    def test_network_wait_keeps_manual_retry_and_removed_conversation(self):
+        self.job.update(state="waiting", recovery={"category": "network", "stage": "analysis",
+                        "attempt": 1, "limit": 3, "retry_at": "2026-12-27T07:00:00+00:00"}, note="平台模型 HTTP 429")
         self.page.goto(BASE + "#jobs/batch1")
-        expect(self.page.locator("#live-progress")).to_contain_text("自动续跑")
+        expect(self.page.locator("#live-progress")).to_contain_text("自动重试 1 / 3")
         expect(self.page.locator("nav")).not_to_contain_text("应用对话")
-        expect(self.page.locator('[data-act="op:auto"]')).to_have_count(0)
+        expect(self.page.get_by_role("button", name="立即重试")).to_be_visible()
