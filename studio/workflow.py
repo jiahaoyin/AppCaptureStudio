@@ -15,7 +15,7 @@ from pathlib import Path
 
 from .build import (FLUTTER_BUILD_COMPATIBILITY, PROBE_SIGNATURE,
                     flutter_path, identify, produce, restore, source_info)
-from . import agent, capture, preferences, recovery, scenes, quality
+from . import agent, capture, preferences, recovery, scenes, quality, scene_context
 from .analysis_evidence import save_failure_frame, source_link
 from .capture import Device
 from .common import DATA, ROOT, read, save, sha
@@ -1501,6 +1501,7 @@ def _prepare(job, *, trial=None):
         config.update(recipe=recipe_config,demo=seeds["demo"],media=seeds["media"],adapter_text=seeds["adapter_text"],gallery=seeds.get("gallery",[]))
         save(bundle/"injection_plan.json",dict(decision=injection,manifest=seeds["manifest"]))
     recipe = Recipe.model_validate(config["recipe"])
+    scene_context.prepare(config, recipe, injection, report)
     patch = capture_source_patch(config, patch)
     if recipe.startup_patch:
         paths = [item.path for item in (patch, *patch.additional) if item.startup_strategy]
@@ -1531,6 +1532,13 @@ def _prepare(job, *, trial=None):
         with build_lock:
             meta = produce(config, bundle, report)
     _check_package(config, meta)
+    if config.get("scene_policy"):
+        config["scene_policy"].pop("context", None)
+        if context := meta.get("scene_context"):
+            bypass = analysis.get("scene_bypass", []) if analysis else []
+            config["scene_policy"]["context"] = dict(context, bypass=bypass)
+            report(f"场景适配器已编入本批 Debug 包 · {len(context['pages'])} 个入口"
+                   + (" · " + "、".join(context['storage']) if context["storage"] else ""))
     if analysis and meta.get("analysis_fingerprint") != analysis["fingerprint"]:
         meta["analysis_fingerprint"] = analysis["fingerprint"]
         save(attestation, meta)
@@ -2176,19 +2184,38 @@ def _capture_targets(job, config, base, recipe, device, apk, media, analysis, cu
     start, resume_step = resume or (0, 0)
     policy = config.get("scene_policy")
     roots = (policy or {}).get("roots", {})
+    context = (policy or {}).get("context", {})
+    direct = set(context.get("pages", ())) if replay and resume is None else set()
+    direct -= {key for key, root in roots.items() if "page" in root}
+    direct.difference_update(context.get("bypass", ()))
+    attempted, opened = None, None
     failures = {}
     last_error = None
     blocked = False
     if policy:
         # Replay only the dependency groups containing missing/retaken shots.
-        needed = set()
+        needed, missing_positions = set(), []
         for pos in range(pending, 0, -1):
             item = recipe.targets[pos-1]
             missing = item.id not in current and (not trial or item.id in trial.targets)
             if (item.id == retake_id if retake_id else missing):
                 needed.add(pos)
+                missing_positions.append(pos)
             if pos in needed and item.id not in roots and pos > 1:
                 needed.add(pos-1)
+        # For a lone missing scene, try the existing business context first.
+        # Collapse its dependency group only after observing the actual page.
+        if len(missing_positions) == 1 and len(needed) > 1:
+            pos = missing_positions[0]
+            item = recipe.targets[pos - 1]
+            if item.id in direct:
+                attempted = item.id
+                report(f"{item.title} · 尝试从当前业务入口直达", "capture")
+                if device.open_scene(item) is True:
+                    opened = item.id
+                    needed = {pos}
+                else:
+                    report(f"{item.title} · 上下文不匹配，恢复原有导航步骤", "capture")
         save(base / "scene-report.json", {"failures": failures})
     for target_index, target in enumerate(recipe.targets[start:], start + 1):
         if target_index > pending or (not replay and target_index != retake):
@@ -2199,7 +2226,7 @@ def _capture_targets(job, config, base, recipe, device, apk, media, analysis, cu
                 continue
             if route:
                 blocked = False
-            if blocked:
+            if blocked and target.id not in direct:
                 failures[target.id] = "前置页面不可用"
                 continue
             if (not trial and not retake_id and len(current) >= 5 and analysis.get("local_plan") == "tabs"
@@ -2216,7 +2243,20 @@ def _capture_targets(job, config, base, recipe, device, apk, media, analysis, cu
         previous_action = None
         try:
             run_steps = replay
-            if route and replay and "entry" in route:
+            if route and opened != target.id and context.get("pages"):
+                device.restore_scene_root()
+            direct_hit = opened == target.id
+            if target.id in direct and attempted != target.id:
+                direct_hit = device.open_scene(target) is True
+                if not direct_hit:
+                    report(f"{target.title} · 场景未命中，沿用原有页面操作", "capture")
+            if direct_hit:
+                report(f"{target.title} · 场景直达已核验", "capture")
+                run_steps = blocked = False
+            elif blocked:
+                failures[target.id] = "前置页面不可用"
+                continue
+            elif route and replay and "entry" in route:
                 try:
                     device.wait_page(route["entry"], excludes=recipe.entry_excludes, timeout=2)
                 except capture.PageWaitError:
@@ -2265,6 +2305,8 @@ def _capture_targets(job, config, base, recipe, device, apk, media, analysis, cu
             shot = device.photograph(target, base/"raw",
                                      comparison_files=[base/"raw"/s["file"] for s in current.values()],
                                      comparison_shots=list(current.values()))
+            if target.id in direct:
+                shot["scene_path"] = "direct" if direct_hit else "fallback"
             if shot.get("demo_unobserved"):
                 report(f"{target.title} · 页面已加载，控件树未提供演示标记，按可见内容继续采集 · "
                        + "、".join(shot["demo_unobserved"]), "capture")

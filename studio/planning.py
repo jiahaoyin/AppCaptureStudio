@@ -1392,7 +1392,7 @@ def _check_executable_fields(data, injection):
             for i, step in enumerate(steps):
                 fields(step, Action.model_fields, f"{path}[{i}]")
 
-    fields(injection, ("reason", "preferences", "resources"), "injection")
+    fields(injection, ("reason", "preferences", "resources", "scene_context"), "injection")
     for i, pref in enumerate(injection.get("preferences", [])):
         fields(pref, ("key", "type", "value"), f"injection.preferences[{i}]")
     for i, resource in enumerate(injection.get("resources", [])):
@@ -2303,7 +2303,7 @@ def validate_repair_prefix(recipe, injection, previous_recipe, previous_injectio
             or recipe.startup_steps != previous.startup_steps or recipe.startup_patch != previous.startup_patch
             or recipe.setup_ready != previous.setup_ready or recipe.targets[:count] != targets):
         raise ValueError("已验截图的启动步骤、目标顺序、操作与就绪条件必须原样保留，只修订失败段及后续目标")
-    if any(injection.get(field, []) != previous_injection.get(field, []) for field in ("resources", "preferences")):
+    if any(injection.get(field, []) != previous_injection.get(field, []) for field in ("resources", "preferences", "scene_context")):
         raise ValueError("已有通过设备验证的截图，修订导航时必须保留原演示资源和首选项")
 
 
@@ -2323,7 +2323,7 @@ def validate_repair_progress(recipe, injection, previous_recipe, previous_inject
         if injection.get("preferences", []) != previous_injection.get("preferences", []):
             return
         raise ValueError("设备仍在首启页面，请修改首启源码策略或首启操作")
-    if any(injection.get(key, []) != previous_injection.get(key, []) for key in ("resources", "preferences")):
+    if any(injection.get(key, []) != previous_injection.get(key, []) for key in ("resources", "preferences", "scene_context")):
         return
     if observation.get("visual_feedback"):
         if _visual_actions(recipe.setup) != _visual_actions(previous.setup):
@@ -2525,7 +2525,7 @@ def _scope_startup_repair(raw, previous, previous_injection, observation):
     if (observation.get("target") != "setup" or not observation.get("startup_blocker")
             or observation.get("action") or observation.get("verified_prefix") or not previous.get("startup_steps")
             or not isinstance(recipe, dict) or not isinstance(injection, dict)
-            or any(injection.get(key, []) != previous_injection.get(key, []) for key in ("resources", "preferences"))):
+            or any(injection.get(key, []) != previous_injection.get(key, []) for key in ("resources", "preferences", "scene_context"))):
         return raw
 
     def entry_widgets(plan):
@@ -2585,7 +2585,7 @@ def _repair_contract(recipe, injection, previous, previous_injection, observatio
     if strict:
         if (bound.model_dump(exclude={"summary"}) == old.model_dump(exclude={"summary"})
                 and all(injection.get(key, []) == previous_injection.get(key, [])
-                        for key in ("preferences", "resources"))):
+                        for key in ("preferences", "resources", "scene_context"))):
             raise ValueError("回修没有改变实际执行路线或数据，不得仅修改摘要、说明或重复原配方")
         validate_repair_progress(*arguments)
     else:
@@ -2888,7 +2888,11 @@ def analyze(config,base,report):
         supplied["previous_capture_recipe"] = reference
         if config.get("reference_injection") is not None:
             supplied["previous_injection"] = config["reference_injection"]
+    from . import scene_context
+    available = scene_context.catalog(config) if source and strict_source else {}
     outbound = dict(supplied)
+    if available:
+        outbound["scene_catalog"] = available
     if source:
         index = source.document("navigation", "页面和控件索引", {
             "页面": {source_link(path): labels for path, labels in proof["screens"].items()},
@@ -2930,6 +2934,10 @@ def analyze(config,base,report):
     repairing = strict_source and bool(config.get("observations"))
     system = (_repair_prompt(config["observations"], source) if repairing else
               _planning_prompt(config, supplied, source, prefer_populated, agent_context))
+    if available:
+        system += scene_context.PROMPT
+        if repairing:
+            system += scene_context.REPAIR_PROMPT
     request_profile = {"reasoning_effort": ANALYSIS_REASONING_EFFORT, "max_tokens": ANALYSIS_MAX_TOKENS,
                        "context_budget": ANALYSIS_CONTEXT_TOKENS, "compact_at": ANALYSIS_COMPACT_TOKENS,
                        "source_tools": bool(source), "conversation_version": 10}
@@ -2967,6 +2975,11 @@ def analyze(config,base,report):
             prefer_populated=prefer_populated, scene_mode=config.get("scene_mode", False),
             previous_roots=(config.get("scene_policy") or {}).get("roots"))
         if strict_source:
+            if config.get("scene_mode") and (available or "scene_context" in injection):
+                scene_context.normalize(config, recipe, injection, available, warnings,
+                                        supplied.get("previous_injection"), config.get("observations"))
+            else:
+                injection.pop("scene_context", None)
             if config.get("observations") and previous and "previous_injection" in supplied:
                 injection = _normalize_device_repair(recipe, injection, previous, supplied["previous_injection"], warnings)
             if source:
@@ -3213,6 +3226,18 @@ def analyze(config,base,report):
                       profile=profile, recipe=recipe.model_dump(),
                       injection=injection, source_files=list(proof["screens"]), repair_attempts=failures,
                       retry_counts=retry_counts, validation_warnings=warnings, fallbacks=fallbacks)
+        if repairing and config.get("scene_mode"):
+            failed = config["observations"].get("target")
+            prior = config.get("reference_injection") or {}
+            prior_context = (config.get("scene_policy") or {}).get("context", {})
+            bypass = set(prior_context.get("bypass", ()))
+            if failed and prior.get("scene_context") == injection.get("scene_context"):
+                # A requested reroute must actually exercise the new steps.
+                bypass.add(failed)
+            else:
+                bypass.discard(failed)
+            if bypass:
+                result["scene_bypass"] = [t.id for t in recipe.targets if t.id in bypass]
         if config.get("scene_mode") and isinstance(raw.get("core_targets"), list):
             result["core_targets"] = [key for key in raw["core_targets"] if isinstance(key, str)
                                       and any(t.id == key for t in recipe.targets)]

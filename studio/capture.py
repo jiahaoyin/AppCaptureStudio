@@ -188,6 +188,7 @@ class Device:
         self.activity = meta["activity"]
         self.probe = meta.get("probe") == 1
         self.probe_dir = None
+        self.scene_context = meta.get("scene_context", {}) if self.probe else {}
         self.scene_pages = frozenset(meta.get("scene_pages", ())) if self.probe else frozenset()
         self.gallery = {}
         self.apk_sha = meta.get("sha256")
@@ -358,7 +359,135 @@ class Device:
         self.adb("shell", "input", "keyevent", "KEYCODE_WAKEUP", timeout=6)
         self.adb("shell", "wm", "dismiss-keyguard", timeout=8)
 
+    def _new_sandbox(self):
+        """Only opt a fresh workstation installation into optional local seed writes."""
+        if not (getattr(self, "scene_mode", False) and self.probe and self.apk_sha):
+            return False
+        try:
+            current = self.adb("shell", "am", "get-current-user", timeout=5).strip()
+            if current != b"0":
+                return False
+            packages = self.adb("shell", "pm", "list", "packages", "-u", "--user", "0", timeout=8)
+            names = packages.splitlines()
+            return b"package:android" in names and f"package:{self.package}".encode() not in names
+        except (OSError, ValueError):
+            return False
+
+    def _mark_sandbox(self, apk):
+        try:
+            if self.installed_apk_matches(apk):
+                cmd = "mkdir -p files && printf capture-v1 > files/acs_scene_sandbox"
+                self.adb("shell", f"{shlex.join(self.run_as())} sh -c {shlex.quote(cmd)}", timeout=6)
+        except (OSError, ValueError):
+            # The app can still be photographed normally without persistent samples.
+            return
+
+    def open_scene(self, target):
+        """Try a generated route once. Never tap blindly after a missing acknowledgement."""
+        context = getattr(self, "scene_context", {})
+        page = context.get("pages", {}).get(target.id)
+        if not (getattr(self, "scene_mode", False) and self.probe and page
+                and "widget:" + page in target.ready_labels):
+            return False
+        self.foreground()
+        rows = self.flutter_labels()
+        if not rows or self.startup_blocker([row["label"] for row in rows]):
+            return False
+        if any(row.get("inputFocus") or page in row.get("owners", ()) for row in rows):
+            return False
+        hosts = [r for r in rows if isinstance(r.get("host"), dict)
+                 and all(type(r["host"].get(k)) is int for k in ("view", "anchor", "navigator"))]
+        if not hosts or len({(r["host"]["view"], r["host"]["navigator"]) for r in hosts}) != 1:
+            return False
+        if target.id in context.get("scoped", ()):
+            # A list may provide a different object for every row. Borrow only
+            # from an unambiguous visible control in the requested subtree.
+            label = label_text(target.steps[-1].label)
+            hosts = [r for r in hosts if label_text(r["label"].removeprefix("enabled:")) == label]
+            if len({(r["x"], r["y"]) for r in hosts}) != 1:
+                return False
+        anchor = max(hosts, key=lambda r: len(r.get("owners", ())))["host"]
+        ticket = uuid.uuid4().hex
+        command = {key: anchor[key] for key in ("view", "anchor", "navigator")}
+        receipt = self._probe_command(scene=dict(command, target=target.id, ticket=ticket))
+        if receipt is False:
+            return False
+        try:
+            self.wait_page((*target.ready_labels, *target.demo_ready), excludes=target.ready_excludes,
+                           for_capture=True, timeout=6)
+            proof = self.flutter_labels()
+            if any(r.get("host", {}).get("ticket") == ticket and page in r.get("owners", ()) for r in proof):
+                self.foreground()
+                self._scene_tickets = [*getattr(self, "_scene_tickets", ()), ticket]
+                return True
+        except (ForegroundLost, PermissionBlocked):
+            raise
+        except ValueError as error:
+            if not isinstance(error, PageWaitError) and not str(error).startswith("页面包含 Flutter 渲染错误"):
+                raise
+        # Only the exact private route can be removed. A gone/mismatched route
+        # must never cause an unrelated pop or a second action on another page.
+        if self._probe_command(scene={"ticket": ticket, "revert": True}) is True:
+            self.foreground()
+            return False
+        raise PageWaitError(target.ready_labels, unsettled=True)
+
+    def restore_scene_root(self):
+        """Remove only pages opened by our debug host before selecting another root."""
+        pending = getattr(self, "_scene_tickets", [])
+        while pending:
+            self.foreground()
+            rows = self.flutter_labels()
+            tickets = {row.get("host", {}).get("ticket") for row in rows}
+            owned = set(pending).intersection(tickets)
+            if not owned:
+                # User actions may have popped the generated route already.
+                break
+            if len(owned) != 1:
+                raise PageWaitError(["场景入口"], unsettled=True)
+            ticket = owned.pop()
+            if self._probe_command(scene={"ticket": ticket, "revert": True}) is not True:
+                raise PageWaitError(["场景入口"], unsettled=True)
+            pending.remove(ticket)
+
+    def _recover_slow_seed(self, apk, render_args):
+        """Restart once, with the private skip marker, if a storage plugin hangs.
+
+        A timed-out Dart Future may still write or close a handle. Never call
+        application.main() concurrently with unfinished initialization.
+        """
+        if not getattr(self, "scene_context", {}).get("storage"):
+            return False
+        try:
+            pid = self.adb("shell", "pidof", self.package, timeout=4).decode().strip()
+            if not pid.isdecimal():
+                return False
+            pending = f"""
+                [ -f files/acs_scene_sandbox ] || exit 0
+                for lock in cache/acs_scene_preparing code_cache/acs_scene_preparing; do
+                    [ -f "$lock" ] || continue
+                    i=0
+                    while [ -f "$lock" ] && [ "$(cat "$lock")" = "{pid}" ]; do
+                        if [ "$i" -ge 40 ]; then printf pending; exit 0; fi
+                        i=$((i+1)); sleep 0.25
+                    done
+                done
+                exit 0
+            """
+            state = self.adb("shell", f"{shlex.join(self.run_as())} sh -c {shlex.quote(pending)}", timeout=15)
+            if (state != b"pending" or not self.installed_apk_matches(apk)
+                    or self.adb("shell", "pidof", self.package, timeout=4).decode().strip() != pid):
+                return False
+        except (ValueError, OSError):
+            return False
+        self.adb("shell", "am", "force-stop", self.package)
+        self.adb("shell", "am", "start", "-W", "-n", f"{self.package}/{self.activity}", *render_args, timeout=80)
+        self.wait_for_foreground()
+        return True
+
     def launch(self, apk, media=None, *, force_install=False, clean_install=""):
+        self._scene_tickets = []
+        self._storage_reported = False
         from .gallery import PICKERS
         self.permission_attempts = 0
         for _ in range(2):
@@ -366,12 +495,15 @@ class Device:
                 break
             self.adb("shell", "input", "keyevent", "4")
             time.sleep(.4)
+        fresh = bool(clean_install) or self._new_sandbox()
         if clean_install:
             self._install_clean(apk, clean_install)
             reused = False
         else:
             reused = self.ensure_installed(apk, force_install=force_install)
         self.adb("shell", "am", "force-stop", self.package)
+        if fresh and getattr(self, "scene_mode", False) and self.probe:
+            self._mark_sandbox(apk)
         if media:
             private = self.run_as()
             self.adb("shell",*private,"mkdir","-p","files/appcapture_demo")
@@ -399,6 +531,8 @@ class Device:
                 raise ValueError("设备连接中断，未能确认应用冷启动") from exc
             raise
         self.wait_for_foreground()
+        if self._recover_slow_seed(apk, render_args):
+            return "场景数据准备超时，已关闭本次进程并跳过额外写入，继续原流程"
         if clean_install:
             return "已在 Owner 用户干净安装并核验本批 APK"
         if force_install:
@@ -470,6 +604,17 @@ class Device:
         if not isinstance(rows, list):
             return []
         self.probe_dir = directory.strip().decode("ascii")
+        if (getattr(self, "scene_context", {}).get("storage") and not getattr(self, "_storage_reported", False)
+                and getattr(self, "report_permission", None)):
+            notes = {"prepared": "已执行样例准备，保留已有内容，继续核验页面",
+                     "skipped": "本次未启动存储写入，沿用应用现有内容",
+                     "fallback": "部分存储样例未能准备，继续尝试原有导航和可用内容"}
+            for row in rows:
+                host = row.get("host") if isinstance(row, dict) else None
+                if isinstance(host, dict) and isinstance(host.get("storage"), str) and host["storage"] in notes:
+                    self.report_permission(notes[host["storage"]])
+                    self._storage_reported = True
+                    break
         for row in rows:
             if isinstance(row, dict) and row.get("render_error") is True:
                 message = " ".join(str(row.get("label") or "ErrorWidget").split())[:350]
@@ -1049,7 +1194,8 @@ class Device:
             return False
         token = uuid.uuid4().hex
         # Both timestamps are device-local. A navigation observation is single-use.
-        observation = command.get("tab") or command.get("page")
+        scene = command.get("scene") or {}
+        observation = command.get("tab") or command.get("page") or (scene if "view" in scene else None)
         if observation:
             expires = observation["view"] // 1000 + 3000
         else:
@@ -1160,7 +1306,7 @@ class Device:
         if (not getattr(self, "scene_mode", False) or not getattr(self, "scene_pages", None)
                 or not target or len(target.steps) != 1 or target.steps[0] is not action
                 or action.kind != "tap" or not action.before or not action.expect or action.retry_on
-                or action.anchor or action.match_index or action.reveal):
+                or action.match_index or action.reveal):
             return None
         markers = [m[7:] for m in target.ready_labels if m.startswith("widget:")]
         if len(markers) != 1 or markers[0] not in self.scene_pages:
@@ -1174,20 +1320,45 @@ class Device:
             return None
         source = self.runtime_source_ref(action.source_ref) if action.source_ref else None
         choices = {}
+        # For argument-bearing destinations, bind an actual user-visible item to
+        # its original callback. A shared builder location alone cannot select it.
+        member_labels = {r["page"]["instance"]: set() for r in rows if isinstance(r.get("page"), dict)
+                         and "control" in r["page"] and type(r["page"].get("instance")) is int}
+        for member in rows:
+            if not member.get("fieldValue") and isinstance(member.get("instances"), dict):
+                for instance in member["instances"].values():
+                    if type(instance) is int and instance in member_labels:
+                        member_labels[instance].add(member["label"])
         for row in rows:
             ref = row.get("page")
             if (not isinstance(ref, dict) or ref.get("widget") != page
                     or type(ref.get("instance")) is not int or type(ref.get("view")) is not int
                     or not isinstance(ref.get("source"), str) or not ref["source"].startswith("source:lib/")
                     or source and ref["source"] != source
-                    or action.stable_ref and row["label"] != action.stable_ref
                     or action.within and action.within not in row.get("owners", ())):
+                continue
+            if "control" in ref:
+                if type(ref["control"]) is not int:
+                    continue
+                labels = member_labels.get(ref["instance"], set())
+                if action.stable_ref and action.stable_ref not in labels:
+                    continue
+                expected = [action.anchor] if action.anchor else []
+                if not action.stable_ref and not (action.anchor and source):
+                    expected.append(action.label)
+                visible = {label_text(label) for label in labels}
+                if any(not label_text(text) or text.startswith(("source:", "widget:"))
+                       or label_text(text) not in visible for text in expected):
+                    continue
+            elif action.anchor or action.stable_ref and row["label"] != action.stable_ref:
                 continue
             choices[ref["source"], ref["instance"]] = row
         if len(choices) != 1:
             return None
         row = next(iter(choices.values()))
         ref = {k: row["page"][k] for k in ("source", "instance", "view", "widget")}
+        if "control" in row["page"]:
+            ref["control"] = row["page"]["control"]
         if self._probe_command(page=ref) is False:
             return None
         # A missing acknowledgement can mean the app navigated. Let _capture_step

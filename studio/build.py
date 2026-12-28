@@ -15,7 +15,7 @@ from urllib.request import url2pathname
 from .common import DATA, child, read, run, save, sha, tool
 from .models import DEFAULT_FLUTTER_VERSION, FLUTTER_VERSIONS
 from .source_patches import PAWPAL_APP, PAWPAL_DEMO, REPLACEABLE_SOURCE, capture_source_patch, source_patch
-from . import build_network, page_size
+from . import build_network, page_size, scene_context
 
 ENTRY = "lib/appcapture_studio_entry.dart"
 ADAPTER = "lib/appcapture_studio_adapter.dart"
@@ -150,7 +150,7 @@ def restore(journal):
             if sha(path) != original_sha:
                 raise ValueError(f"隔离区源码还原校验失败：{path}")
     for name, expected in record["files"].items():
-        if name not in (ENTRY, ADAPTER, PAWPAL_DEMO):
+        if name not in (ENTRY, ADAPTER, PAWPAL_DEMO) and name not in scene_context.INJECTED:
             raise ValueError("注入清单包含未知文件")
         path = child(workspace, name)
         if path.exists():
@@ -345,7 +345,22 @@ def validate_dart_sdk_compatibility(config, flutter_metadata):
         )
 
 
+class _OptionalSceneBuildFailed(ValueError):
+    pass
+
+
 def produce(config, bundle, report):
+    modules, context = scene_context.adapter(config, WRAPPER)
+    try:
+        return _produce(config, bundle, report, modules, context)
+    except _OptionalSceneBuildFailed:
+        # The first attempt has already restored its entire isolated snapshot.
+        # Use a separate cache identity and unchanged normal execution recipe.
+        report("场景适配器编译未通过，已还原隔离区，改用原始 Debug 导航和实拍流程")
+        return _produce(config, bundle, report, {}, {})
+
+
+def _produce(config, bundle, report, modules, context):
     bundle.mkdir(parents=True, exist_ok=True)
     apk = bundle / "capture.apk"
     if config["mode"] == "apk":
@@ -369,7 +384,7 @@ def produce(config, bundle, report):
         inputs = [config["root"],config["source"],config["commit"],str(flutter),version,WRAPPER,adapter,
                   FLUTTER_BUILD_COMPATIBILITY, bool(config.get("gallery")), layout]
         if config.get("scene_mode"):
-            inputs.append("verified-named-pages-v1")
+            inputs.extend(["verified-named-pages-v2", context.get("digest")])
         if patch:
             inputs.append(patch.signature)
         cache_key = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
@@ -402,7 +417,7 @@ def produce(config, bundle, report):
             base_workspace = workspace
             if layout[0] != ".":
                 workspace = child(base_workspace, layout[0])
-            files = {ENTRY: WRAPPER.encode(), ADAPTER: adapter.encode()}
+            files = {ENTRY: WRAPPER.encode(), ADAPTER: adapter.encode(), **modules}
             if patch and patch.generated_path:
                 files[patch.generated_path] = patch.generated_content
             if any(child(workspace, name).exists() for name in files):
@@ -412,6 +427,10 @@ def produce(config, bundle, report):
             replacements = flutter_build_edits(workspace, requested_version)
             isar_updates = page_size.isar_edits(workspace)
             replacements.update(isar_updates)
+            if isar_updates and scene_context.STORAGE in files:
+                path = scene_context.STORAGE
+                files[path] = page_size.isar_imports(files[path])
+                recovery["files"][path] = hashlib.sha256(files[path]).hexdigest()
             for overlay in (patch, *patch.additional) if patch else ():
                 target = child(workspace, overlay.path)
                 original = target.read_bytes()
@@ -462,7 +481,7 @@ def produce(config, bundle, report):
                     from .scene_routes import for_build
                     route_spec, scene_pages = for_build(workspace)
                     if scene_pages:
-                        report(f"已核实 {len(scene_pages)} 个无参业务页面的导航回调")
+                        report(f"已核实 {len(scene_pages)} 个业务页面的原生导航回调")
                 report("正在构建 Flutter Debug APK")
                 log = bundle.parent / "build.log"
                 with log.open("ab") as stream:
@@ -494,7 +513,10 @@ def produce(config, bundle, report):
                     report("正在构建 Flutter Debug APK")
                     proc = subprocess.run(args, timeout=2400, **options)
                 if proc.returncode:
-                    raise ValueError("Flutter 构建失败\n" + build_failure(log, log_offset))
+                    error = build_failure(log, log_offset)
+                    if modules:
+                        raise _OptionalSceneBuildFailed(error)
+                    raise ValueError("Flutter 构建失败\n" + error)
                 built = workspace / "build/app/outputs/flutter-apk/app-debug.apk"
                 report("正在校验 16 KB APK 和原生库对齐")
                 alignment = page_size.verify(built)
@@ -512,6 +534,8 @@ def produce(config, bundle, report):
                           build_inputs=cache_key,
                           probe_signature=PROBE_SIGNATURE, build_compatibility=FLUTTER_BUILD_COMPATIBILITY,
                           page_size=alignment, **metadata)
+            if context:
+                result["scene_context"] = context
             if scene_pages:
                 result["scene_pages"] = scene_pages
             if patch:

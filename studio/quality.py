@@ -141,12 +141,12 @@ def _plan(job, base, root, config, rows, prior, target, report):
         raise ValueError("复核方案与当前产品资料不一致")
     candidate = planning.Recipe.model_validate(revised["recipe"])
     steps = next(t.steps for t in candidate.targets if t.id == target)
-    data = [revised["injection"].get(k, []) for k in ("resources", "preferences")]
+    data = [revised["injection"].get(k, []) for k in ("resources", "preferences", "scene_context")]
     fingerprint = flow._digest([planning._visual_actions(candidate.setup), planning._visual_actions(steps), data])
     if any(h.get("plan") == fingerprint for h in earlier):
         return None
     history[-1].update(plan=fingerprint, actions=[s.kind for s in steps],
-                       changed_data=data != [injection.get(k, []) for k in ("resources", "preferences")])
+                       changed_data=data != [injection.get(k, []) for k in ("resources", "preferences", "scene_context")])
     save(root / "analysis.json", revised)
     # Reuse verified build inputs and existing assets. No write affects the live batch.
     for name in ("bundle", "generated"):

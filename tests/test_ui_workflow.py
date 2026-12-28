@@ -340,6 +340,8 @@ class CaptureUITest(unittest.TestCase):
         expect(self.page.get_by_role("button", name="立即重试")).to_be_visible()
 
     def test_visual_issues_allow_only_explicit_override(self):
+        self.job["shots"][0]["scene_path"] = "direct"
+        self.job["shots"][1]["scene_path"] = "fallback"
         self.job.update(scene_policy={"min": 4, "max": 5, "core": ["home"]},
                         recommended=[shot(i)["file"] for i in [0, 1, 2]], delivery_eligible=True,
                         visual_review={"source": "model", "history": [{"action": "retry", "targets": ["settings"],
@@ -348,6 +350,8 @@ class CaptureUITest(unittest.TestCase):
         page = self.page
         page.goto(BASE + "#jobs/batch1")
         expect(page.locator(".visual-summary")).to_contain_text("1 张未推荐")
+        expect(page.locator(".review-panel")).to_contain_text("场景直达")
+        expect(page.locator(".review-panel")).to_contain_text("常规导航")
         expect(page.locator(".visual-issue")).to_contain_text("<img src=x> 弹窗遮挡")
         expect(page.locator(".visual-issue img")).to_have_count(0)
         expect(page.locator("#approve-delivery")).to_be_disabled()

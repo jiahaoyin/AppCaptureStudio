@@ -828,7 +828,7 @@ function reviewPanel(job) {
       ${reviewable ? `<label class="check"><input type="checkbox" name="shot" value="${esc(shot.file)}"${selected.has(shot.file) ? " checked" : ""}>${esc(target.title)}</label>` : `<strong>${esc(target.title)}</strong>`}
       ${badge}${scene && job.recommended.includes(shot.file) ? '<span class="scene-badge">推荐</span>' : ""}
       ${issue ? `<span class="visual-issue ${issue.severity === "reject" ? "rejected" : ""}">${issue.severity === "reject" ? "请核对" : "提醒"} · ${esc(issue.reason)}</span>` : ""}
-      <small>${esc(shot.width)} × ${esc(shot.height)}</small>${retake}</div>`).join("");
+      <small>${esc(shot.width)} × ${esc(shot.height)}${shot.scene_path === "direct" ? " · 场景直达" : shot.scene_path === "fallback" ? " · 常规导航" : ""}</small>${retake}</div>`).join("");
   }).join("");
   const otherActions = [
     canRetake && button("screenshot-review:revise", "调整计划并重拍整组"),

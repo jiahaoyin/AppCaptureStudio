@@ -9,6 +9,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import 'main.dart' as application;
 import 'appcapture_studio_adapter.dart' as adapter;
+// ACS_IMPORT
 
 final captureIcons = {
   Icons.add: 'add',
@@ -35,9 +36,11 @@ Map<String, dynamic> _namedPages() {
   const data = String.fromEnvironment('ACS_NAMED_PAGES');
   if (data.isNotEmpty && data.length <= 2400) {
     try {
-      final decoded = jsonDecode(utf8.decode(base64Decode(data)));
+      final bytes = data.startsWith('z:')
+          ? zlib.decode(base64Decode(data.substring(2))) : base64Decode(data);
+      final decoded = jsonDecode(utf8.decode(bytes));
       if (decoded is Map<String, dynamic>) return decoded;
-    } on FormatException {
+    } catch (_) {
       // A missing or incompatible route index leaves ordinary taps available.
     }
   }
@@ -54,12 +57,26 @@ VoidCallback? _pageCallback(Widget widget) {
   return null;
 }
 
+VoidCallback? _disposeSession;
+
+void disposeCapture() {
+  _disposeSession?.call();
+  _disposeSession = null;
+}
+
 // This entry is placed only in the isolated Debug build.
 Future<void> main() async {
   if (!kDebugMode) throw StateError('Capture entry requires a debug build');
   final binding = WidgetsFlutterBinding.ensureInitialized();
-  binding.ensureSemantics();
+  disposeCapture();
+  final semantics = binding.ensureSemantics();
+  Timer? poll;
+  _disposeSession = () {
+    poll?.cancel();
+    semantics.dispose();
+  };
   await adapter.prepareCapture();
+  // ACS_INIT
   final cache = Directory.systemTemp.path;
   final request = File('$cache/acs_view.req');
   final result = File('$cache/acs_view.json');
@@ -67,7 +84,7 @@ Future<void> main() async {
   final editResult = File('$cache/acs_edit.json');
   final namedPages = _namedPages();
   int? lastView;
-  Timer.periodic(const Duration(milliseconds: 300), (_) {
+  poll = Timer.periodic(const Duration(milliseconds: 300), (_) {
     if (!request.existsSync() && !editRequest.existsSync()) return;
     try {
       final edit = editRequest.existsSync() ? jsonDecode(editRequest.readAsStringSync()) as Map : null;
@@ -76,6 +93,7 @@ Future<void> main() async {
       final previousView = lastView;
       final viewStamp = DateTime.now().microsecondsSinceEpoch;
       lastView = viewStamp;
+      // ACS_VIEW
       final bars = <Element>{};
       VoidCallback? selectTab;
       VoidCallback? openPage;
@@ -220,16 +238,26 @@ Future<void> main() async {
                 // Never push a route supplied by the host. A source-proven original
                 // callback keeps the app's context, navigator and transition logic.
                 final named = source == null ? null : namedPages[source];
-                if (named is List && named.length == 2 && named[0] is String && named[1] is String) {
+                if (named is List && (named.length == 2 || named.length == 3 && named[2] == 'bound') &&
+                    named[0] is String && named[1] is String) {
                   final open = _pageCallback(widget);
                   final app = el.findAncestorWidgetOfExactType<MaterialApp>();
                   final navigator = Navigator.maybeOf(el);
-                  if (open != null && app?.routes?.containsKey(named[0]) == true &&
+                  final bound = named.length == 3;
+                  final allowed = const {'@push', '@go', '@get'}.contains(named[0]) ||
+                      named[0] == '@generated' && app?.onGenerateRoute != null ||
+                      app?.routes?.containsKey(named[0]) == true;
+                  if (open != null && allowed &&
                       navigator != null && identical(navigator, Navigator.maybeOf(el, rootNavigator: true)) &&
                       ModalRoute.of(el)?.isCurrent == true) {
                     final instance = identityHashCode(el);
-                    row['page'] = {'source': source, 'view': viewStamp, 'instance': instance, 'widget': named[1]};
-                    if (requestedPage is Map && requestedPage['source'] == source) {
+                    // Recycled list elements may now hold a different item. Bind
+                    // parameterized navigation to the exact immutable widget too.
+                    final control = identityHashCode(widget);
+                    row['page'] = {'source': source, 'view': viewStamp, 'instance': instance, 'widget': named[1],
+                      if (bound) 'control': control};
+                    if (requestedPage is Map && requestedPage['source'] == source &&
+                        (!bound || requestedPage['instance'] == instance && requestedPage['control'] == control)) {
                       pageMatches++;
                       if (requestedPage['widget'] == named[1] && requestedPage['instance'] == instance &&
                           previousView != null && requestedPage['view'] == previousView) {
@@ -239,6 +267,7 @@ Future<void> main() async {
                   }
                 }
                 labels.add(row);
+                // ACS_ROW
                 for (final reference in stable) {
                   if (reference != row['label']) labels.add({...row, 'label': reference});
                 }
@@ -282,6 +311,7 @@ Future<void> main() async {
         final valid = edit['expires'] is int && now <= edit['expires'];
         final navigate = requestedTab != null && requestedPage == null && bars.length == 1
             ? selectTab : requestedTab == null && pageMatches == 1 ? openPage : null;
+        // ACS_COMMAND
         if (requestedTab != null || requestedPage != null) {
           final age = previousView == null ? -1 : now - previousView ~/ 1000;
           if (valid && age >= 0 && age <= 3000 && navigate != null &&
