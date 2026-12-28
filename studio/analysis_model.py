@@ -221,7 +221,8 @@ def send(operation, model, messages, *, source=None, image=None, trace, fixed_ta
                 f"取证阶段已结束。根据已有证据输出{output}，保留有效内容并修正指定问题。"
             )
             if preserve_targets:
-                closing_instruction += "保留当前执行配方的全部目标及其数量、顺序、ID、标题和源码依据，仅修订失败段及受影响的后续动作。"
+                closing_instruction += ("保留当前执行配方的全部目标及其数量、顺序、ID、标题和源码依据。"
+                                        "提交 recipe_patch，仅写变化字段。目标条目用原 id，不要回传标题、源码依据、解释或已验目标。")
             else:
                 closing_instruction += "只选择能从现有证据确认的路线；请用已证实且可达的目标替代证据不足的目标。"
         if finalize and not final_prompt_added:

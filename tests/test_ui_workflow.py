@@ -113,6 +113,9 @@ class CaptureUITest(unittest.TestCase):
                 self.job.update(state="review", shots=[shot(i) for i in reversed(range(5))],
                                 delivery_eligible=True, note="请审核")
                 return route.fulfill(json={"id": "batch1"})
+            if path.endswith("/visual-review"):
+                self.job.update(state="queued", note="复查中")
+                return route.fulfill(json={"id": "batch1"})
             if path.endswith("/review"):
                 self.job.update(state="queued", shots=[], previous_shots=self.job["shots"])
                 return route.fulfill(json={"state": "queued"})
@@ -335,3 +338,36 @@ class CaptureUITest(unittest.TestCase):
         expect(self.page.locator("#live-progress")).to_contain_text("自动重试 1 / 3")
         expect(self.page.locator("nav")).not_to_contain_text("应用对话")
         expect(self.page.get_by_role("button", name="立即重试")).to_be_visible()
+
+    def test_visual_issues_allow_only_explicit_override(self):
+        self.job.update(scene_policy={"min": 4, "max": 5, "core": ["home"]},
+                        recommended=[shot(i)["file"] for i in [0, 1, 2]], delivery_eligible=True,
+                        visual_review={"source": "model", "history": [{"action": "retry", "targets": ["settings"],
+                                         "outcome": "unchanged"}], "issues": {"settings": {
+                            "severity": "reject", "reason": "<img src=x> 弹窗遮挡"}}})
+        page = self.page
+        page.goto(BASE + "#jobs/batch1")
+        expect(page.locator(".visual-summary")).to_contain_text("1 张未推荐")
+        expect(page.locator(".visual-issue")).to_contain_text("<img src=x> 弹窗遮挡")
+        expect(page.locator(".visual-issue img")).to_have_count(0)
+        expect(page.locator("#approve-delivery")).to_be_disabled()
+        page.locator('input[value="page-3.png"]').check()
+        page.locator("#approve-delivery").click()
+        page.locator("#reselect-shots").click()
+        self.assertFalse(self.posts)
+        page.set_viewport_size({"width": 375, "height": 850})
+        self.assertTrue(page.evaluate("document.body.scrollWidth <= innerWidth"))
+        page.locator("#approve-delivery").click()
+        page.locator("#confirm-issues").click()
+        expect(page.locator(".archive-status")).to_contain_text("平台离线")
+        self.assertEqual(self.posts[-1][1]["confirmed_issues"], ["hash-3"])
+
+    def test_manual_visual_recheck_submits_only_current_revision(self):
+        self.job.update(scene_policy={"min": 4, "max": 5, "core": []}, recommended=[],
+                        visual_review={"source": "local", "note": "已按本地规则检查"})
+        page = self.page
+        page.goto(BASE + "#jobs/batch1")
+        expect(page.locator(".visual-summary")).to_contain_text("本地检查")
+        page.get_by_role("button", name="复查并按需补拍").click()
+        expect(page.locator("#live-progress")).to_contain_text("复查中")
+        self.assertEqual(self.posts[-1][:2], ("/api/jobs/batch1/visual-review", {"expected_event": 7}))

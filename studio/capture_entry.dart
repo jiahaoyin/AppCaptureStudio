@@ -1,9 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui' show AppLifecycleState;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart' show HitTestResult;
-import 'package:flutter/material.dart' show BottomNavigationBar, NavigationBar, ButtonStyleButton, Checkbox, FloatingActionButton, IconButton, Icons, InkResponse, ListTile, TextField, Tooltip;
+import 'package:flutter/material.dart' show BottomNavigationBar, NavigationBar, NavigationDestination, MaterialApp, ButtonStyleButton, Checkbox, FloatingActionButton, IconButton, Icons, InkResponse, ListTile, TextField, Tooltip;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import 'main.dart' as application;
@@ -30,6 +31,29 @@ final captureIcons = {
   Icons.check: 'check',
 };
 
+Map<String, dynamic> _namedPages() {
+  const data = String.fromEnvironment('ACS_NAMED_PAGES');
+  if (data.isNotEmpty && data.length <= 2400) {
+    try {
+      final decoded = jsonDecode(utf8.decode(base64Decode(data)));
+      if (decoded is Map<String, dynamic>) return decoded;
+    } on FormatException {
+      // A missing or incompatible route index leaves ordinary taps available.
+    }
+  }
+  return {};
+}
+
+VoidCallback? _pageCallback(Widget widget) {
+  if (widget is ButtonStyleButton) return widget.onPressed;
+  if (widget is IconButton) return widget.onPressed;
+  if (widget is FloatingActionButton) return widget.onPressed;
+  if (widget is InkResponse) return widget.onTap;
+  if (widget is GestureDetector) return widget.onTap;
+  if (widget is ListTile && widget.enabled) return widget.onTap;
+  return null;
+}
+
 // This entry is placed only in the isolated Debug build.
 Future<void> main() async {
   if (!kDebugMode) throw StateError('Capture entry requires a debug build');
@@ -41,10 +65,40 @@ Future<void> main() async {
   final result = File('$cache/acs_view.json');
   final editRequest = File('$cache/acs_edit.req');
   final editResult = File('$cache/acs_edit.json');
+  final namedPages = _namedPages();
+  int? lastView;
   Timer.periodic(const Duration(milliseconds: 300), (_) {
     if (!request.existsSync() && !editRequest.existsSync()) return;
     try {
       final edit = editRequest.existsSync() ? jsonDecode(editRequest.readAsStringSync()) as Map : null;
+      final requestedTab = edit?['tab'];
+      final requestedPage = edit?['page'];
+      final previousView = lastView;
+      final viewStamp = DateTime.now().microsecondsSinceEpoch;
+      lastView = viewStamp;
+      final bars = <Element>{};
+      VoidCallback? selectTab;
+      VoidCallback? openPage;
+      var pageMatches = 0;
+
+      // Only the last hit-tested view can authorize a single navigation command.
+      // Resolve the current callback again instead of keeping a widget alive.
+      Map<String, int> destination(Element bar, int index, int count, int selected,
+          ValueChanged<int>? open, {bool disabled = false}) {
+        bars.add(bar);
+        final instance = identityHashCode(bar);
+        if (open != null && !disabled && index != selected && count >= 2 && count <= 8 &&
+            requestedTab is Map && previousView != null && requestedTab['view'] == previousView &&
+            requestedTab['bar'] == bar.widget.runtimeType.toString() &&
+            requestedTab['instance'] == instance && requestedTab['count'] == count &&
+            requestedTab['index'] == index && requestedTab['selected'] == selected) {
+          selectTab = () => open(index);
+        }
+        return {'index': index, 'count': count, 'selected': selected, 'instance': instance,
+          if (disabled) 'disabled': 1,
+          if (open != null && !disabled) 'view': viewStamp};
+      }
+
       final editors = <EditableTextState>[];
       final labels = <Map<String, Object>>[];
       final focused = <Element>{};
@@ -133,19 +187,21 @@ Future<void> main() async {
                 Map<String, int>? tab;
                 el.visitAncestorElements((ancestor) {
                   final bar = ancestor.widget;
-                  if (tab == null && bar is NavigationBar && bar.onDestinationSelected != null) {
+                  if (tab == null && bar is NavigationBar) {
                     final matches = bar.destinations.asMap().entries.where((e) => chain.contains(e.value));
                     if (matches.length == 1) {
-                      tab = {'index': matches.single.key, 'count': bar.destinations.length,
-                        'selected': bar.selectedIndex, 'instance': identityHashCode(ancestor)};
+                      final item = matches.single.value;
+                      tab = destination(ancestor, matches.single.key, bar.destinations.length, bar.selectedIndex,
+                          item is NavigationDestination ? bar.onDestinationSelected : null,
+                          disabled: bar.onDestinationSelected == null || item is NavigationDestination && !item.enabled);
                     }
                   }
-                  if (tab == null && bar is BottomNavigationBar && bar.onTap != null) {
+                  if (tab == null && bar is BottomNavigationBar) {
                     final matches = bar.items.asMap().entries.where((e) =>
                         chain.contains(e.value.icon) || chain.contains(e.value.activeIcon));
                     if (matches.length == 1) {
-                      tab = {'index': matches.single.key, 'count': bar.items.length,
-                        'selected': bar.currentIndex, 'instance': identityHashCode(ancestor)};
+                      tab = destination(ancestor, matches.single.key, bar.items.length, bar.currentIndex, bar.onTap,
+                          disabled: bar.onTap == null);
                     }
                   }
                   chain.add(bar);
@@ -161,11 +217,33 @@ Future<void> main() async {
                   if (widget is TextField && !widget.obscureText && widget.controller != null)
                     'inputFocus': focused.contains(el) || (widget.focusNode?.hasFocus ?? false),
                   if (widget is ErrorWidget) 'render_error': true};
+                // Never push a route supplied by the host. A source-proven original
+                // callback keeps the app's context, navigator and transition logic.
+                final named = source == null ? null : namedPages[source];
+                if (named is List && named.length == 2 && named[0] is String && named[1] is String) {
+                  final open = _pageCallback(widget);
+                  final app = el.findAncestorWidgetOfExactType<MaterialApp>();
+                  final navigator = Navigator.maybeOf(el);
+                  if (open != null && app?.routes?.containsKey(named[0]) == true &&
+                      navigator != null && identical(navigator, Navigator.maybeOf(el, rootNavigator: true)) &&
+                      ModalRoute.of(el)?.isCurrent == true) {
+                    final instance = identityHashCode(el);
+                    row['page'] = {'source': source, 'view': viewStamp, 'instance': instance, 'widget': named[1]};
+                    if (requestedPage is Map && requestedPage['source'] == source) {
+                      pageMatches++;
+                      if (requestedPage['widget'] == named[1] && requestedPage['instance'] == instance &&
+                          previousView != null && requestedPage['view'] == previousView) {
+                        openPage = open;
+                      }
+                    }
+                  }
+                }
                 labels.add(row);
                 for (final reference in stable) {
                   if (reference != row['label']) labels.add({...row, 'label': reference});
                 }
-                if (edit != null && widget is TextField && !widget.obscureText && !widget.readOnly &&
+                if (edit != null && requestedTab == null && requestedPage == null &&
+                    widget is TextField && !widget.obscureText && !widget.readOnly &&
                     widget.enabled != false && (edit['selector'] == source || edit['selector'] == label || stable.contains(edit['selector'])) &&
                     (edit['within'] == null || owners.contains(edit['within']))) {
                   void findEditor(Element child) {
@@ -199,8 +277,24 @@ Future<void> main() async {
       if (edit != null) {
         final value = edit['value'];
         var applied = false;
-        if (editors.length == 1 && value is String && value.length <= 120 && edit['expires'] is int &&
-            DateTime.now().millisecondsSinceEpoch <= edit['expires']) {
+        var uncertain = false;
+        final now = DateTime.now().millisecondsSinceEpoch;
+        final valid = edit['expires'] is int && now <= edit['expires'];
+        final navigate = requestedTab != null && requestedPage == null && bars.length == 1
+            ? selectTab : requestedTab == null && pageMatches == 1 ? openPage : null;
+        if (requestedTab != null || requestedPage != null) {
+          final age = previousView == null ? -1 : now - previousView ~/ 1000;
+          if (valid && age >= 0 && age <= 3000 && navigate != null &&
+              binding.lifecycleState == AppLifecycleState.resumed) {
+            try {
+              navigate();
+              applied = true;
+            } catch (_) {
+              // A callback can change state before throwing. Never tap a second time.
+              uncertain = true;
+            }
+          }
+        } else if (valid && editors.length == 1 && value is String && value.length <= 120) {
           final editor = editors.single;
           if (editor.mounted && !editor.widget.readOnly && !editor.widget.obscureText) {
             editor.userUpdateTextEditingValue(TextEditingValue(text: value,
@@ -209,7 +303,8 @@ Future<void> main() async {
           }
         }
         final tmp = File('${editResult.path}.tmp');
-        tmp.writeAsStringSync(jsonEncode({'token': edit['token'], 'applied': applied}));
+        tmp.writeAsStringSync(jsonEncode({'token': edit['token'], 'applied': applied,
+          if (uncertain) 'uncertain': true}));
         tmp.renameSync(editResult.path);
       }
       final tmp = File('${result.path}.tmp');

@@ -36,6 +36,14 @@ class NotificationTests(TestCase):
             self.assertTrue(notifications.check_delivery())
         self.assertEqual(notifications.latest(self.job)["status"],"sent")
 
+    def test_quality_shortfall_lists_available_shots_without_a_failure_alarm(self):
+        event = dict(state="attention", stage="review", job=self.job,
+                     message="已保留 5 张实拍，推荐 3 张，请核对标记画面、补拍或重新检查")
+        detail = notifications._detail(event)
+        self.assertIn("已保留 5 张实拍，推荐 3 张", detail)
+        self.assertIn("复查并按需补拍", detail)
+        self.assertNotIn("最后错误", detail)
+
     def test_callback_is_bound_to_current_job_and_authenticated_and_idempotent(self):
         workflow.mark(self.job,"failed","配置校验需要处理","analysis")
         with patch.object(workflow,"approval_retry_available",return_value=True), \

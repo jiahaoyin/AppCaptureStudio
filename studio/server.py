@@ -18,12 +18,13 @@ from .build import flutter_path, source_info
 from .capture import devices
 from .common import DATA, ROOT, read, save
 from .models import DEFAULT_FLUTTER_VERSION, FLUTTER_VERSIONS, Batch, Project, ScreenshotReview
-from . import cleanup, fusion, notifications, scenes
+from . import cleanup, fusion, notifications, scenes, quality
 
 UI_DIR = ROOT / "web"
 UI_ASSETS = ("appearance.js", "style.css", "app.js")
 UI_ASSET_PATHS = frozenset(f"/{name}" for name in UI_ASSETS)
 REVALIDATE = "no-cache, must-revalidate"
+_sync_lock = threading.Lock()
 
 
 @asynccontextmanager
@@ -379,18 +380,20 @@ def job_detail(key):
                     if shot.get("file") not in active_names and flow.candidate_path(base, shot)]
         previous = list({shot["target"]: shot for shot in archived}.values())
     scene_policy = (config.get("execution_contract") or {}).get("scene_policy")
-    recommendation, failures = [], {}
+    recommendation, failures, visual = [], {}, {}
     if scene_policy:
         if job["state"] == "delivered":
             required = [s["target"] for s in candidates]
         else:
             ranking = read(base / "ranking.json") if (base / "ranking.json").is_file() else {}
             order = ranking.get("order", []) if ranking.get("files") == [s["sha256"] for s in candidates] else []
-            recommendation = scenes.choose(scene_policy, candidates, order)
+            visual = quality.current(base, candidates or progress)
+            recommendation = (quality.recommend(scene_policy, candidates, visual) if visual
+                              else scenes.choose(scene_policy, candidates, order))
             if (base / "scene-report.json").is_file():
                 failures = read(base / "scene-report.json").get("failures", {})
     eligible = bool(required and job["state"] in {"review", "attention"} and
-                    scenes.valid_selection(scene_policy, required, recommendation or candidates))
+                    scenes.valid_selection(scene_policy, required, scenes.choose(scene_policy, candidates)))
     analysis = read(base/"analysis.json") if (base/"analysis.json").is_file() else None
     recipe = config.get("recipe") or (analysis or {}).get("recipe") or {}
     targets = [target for target in recipe.get("targets", []) if not flow.is_feedback(target)]
@@ -415,7 +418,7 @@ def job_detail(key):
     incident = startup.get("failure", {})
     startup_issue = incident.get("message") if startup.get("state") == "failed" else None
     return dict(**job,targets=targets,delivery_targets=required,delivery_eligible=eligible,commit=config.get("commit"),
-                scene_policy=scene_policy, recommended=[s["file"] for s in recommendation], scene_failures=failures,
+                visual_review=visual, scene_policy=scene_policy, recommended=[s["file"] for s in recommendation], scene_failures=failures,
                 summary=recipe.get("summary",""),recipe=recipe,source=config.get("source",""),dirty=config.get("dirty"),
                 screenshot_review={k: review[k] for k in ("decision", "note") if k in review},
                 previous_shots=previous, progress_shots=progress, legacy_archive=bool(legacy_archive),
@@ -453,9 +456,15 @@ def review_job(key: str, review: ScreenshotReview):
     return {"id": key, "state": state}
 
 
+@app.post("/api/jobs/{key}/visual-review")
+def visual_recheck(key: str, expected_event: int = Body(embed=True)):
+    flow.recheck(key, expected_event)
+    return {"id": key}
+
+
 @app.post("/api/jobs/{key}/deliver")
-def export(key, files: list[str] = Body(embed=True)):
-    flow.deliver(key,files)
+def export(key, files: list[str] = Body(embed=True), confirmed_issues: list[str] | None = Body(default=None)):
+    flow.deliver(key, files, confirmed_issues=confirmed_issues or ())
     handoff = None
     if json.loads(flow.get(key)["config"]).get("fusion_id"):
         handoff = sync_delivery(key)
@@ -469,7 +478,9 @@ def sync_delivery(key, confirmed: str = ""):
     job=flow.get(key);cfg=json.loads(job["config"]);base=flow.folder(job)
     if not cfg.get("fusion_id") or job["state"]!="delivered":
         raise ValueError("只有已审核交付的平台任务可以入库")
-    with flow.mutex:
+    # Platform I/O can take minutes. Serialize publications independently
+    # without blocking cancellation or the brief visual review file swap.
+    with _sync_lock:
         target_ids = flow.delivery_targets(job)
         approved = flow.delivery_candidates(job)
         policy = (cfg.get("execution_contract") or {}).get("scene_policy")

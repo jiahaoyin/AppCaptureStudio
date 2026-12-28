@@ -1489,3 +1489,28 @@ button[hidden],
   border: 1px dashed var(--border-strong);
   padding: var(--sp-3);
 }
+.visual-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  margin: var(--sp-3) 0;
+  padding: var(--sp-3);
+  border-radius: var(--r-md);
+  background: var(--hover);
+}
+.visual-summary > div { flex: 1 1 280px; min-width: 0; }
+.visual-summary .hint { margin: var(--sp-1) 0 0; }
+.visual-summary summary { cursor: pointer; margin-top: var(--sp-2); }
+.visual-issue {
+  overflow-wrap: anywhere;
+  color: var(--fg-muted);
+  font-size: var(--fs-sm);
+}
+.visual-issue.rejected {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  border-radius: var(--r-sm);
+  padding: var(--sp-1) var(--sp-2);
+}

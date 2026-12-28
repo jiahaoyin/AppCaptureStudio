@@ -752,6 +752,32 @@ function archiveStatus(job) {
     <p class="hint">${esc(message)}</p>${receipt?.directory ? `<div class="path">${esc(receipt.directory)}</div>` : ""}</section>`;
 }
 
+function visualSummary(job) {
+  const review = job.visual_review || {};
+  const issues = Object.values(review.issues || {});
+  const history = review.history || [];
+  const rejected = issues.filter((item) => item.severity === "reject").length;
+  const parts = [review.source === "model" ? "视觉复核" : review.source ? "本地检查" : "可复查实拍"];
+  if (rejected) parts.push(`${rejected} 张未推荐`);
+  if (issues.length > rejected) parts.push(`${issues.length - rejected} 张提醒`);
+  if (history.length) parts.push(`已补救 ${history.length} 次`);
+  const actions = { spare: "补充备用页", retry: "定向补拍", repair: "修订数据或路线" };
+  const results = { accepted: "已采用", unchanged: "保留原图", failed: "未成功，保留原图", pending: "未完成",
+    interrupted: "上次中断，原图已保留", unverified: "视觉复查暂不可用，原图已保留" };
+  const record = history.map((step) => {
+    const titles = step.targets.map((id) => job.targets.find((t) => t.id === id)?.title || id);
+    return `<li>${esc(actions[step.action])} · ${esc(titles.join("、"))} · ${esc(results[step.outcome])}</li>`;
+  }).join("");
+  const hint = rejected ? "问题图未自动勾选。可单页补拍，确认误判后也可手动选用。" : "";
+  const description = [review.note, hint].filter(Boolean).join("。");
+  return `<div class="visual-summary">
+    <div><strong>${esc(parts.join(" · "))}</strong>
+      ${description ? `<p class="hint">${esc(description)}</p>` : ""}
+      ${record ? `<details><summary>查看补救记录</summary><ol>${record}</ol></details>` : ""}</div>
+    ${button("recheck", "复查并按需补拍")}
+  </div>`;
+}
+
 function reviewPanel(job) {
   const { targets, current, missing, reviewable, canDeliver, status } = reviewState(job);
   const readOnly = job.state === "running" || job.state === "delivered";
@@ -784,6 +810,7 @@ function reviewPanel(job) {
   }) : targets;
   const gallery = sorted.map((target, i) => {
     const core = scene?.core.includes(target.id);
+    const issue = job.visual_review?.issues?.[target.id];
     const badge = core ? '<span class="scene-badge">核心功能</span>' : "";
     const shots = current.filter((shot) => shot.target === target.id);
     const retake = canSingle ? `<button type="button" class="link" data-act="op:retake:${esc(target.id)}" aria-label="只补拍 ${esc(target.title)}">只补拍此页</button>` : "";
@@ -800,6 +827,7 @@ function reviewPanel(job) {
     return shots.map((shot) => `<div class="shot">${previewThumbnail(path(job.id, shot.file) + "?v=" + encodeURIComponent(shot.sha256 || ""), target.title, reviewable ? shot.file : "")}
       ${reviewable ? `<label class="check"><input type="checkbox" name="shot" value="${esc(shot.file)}"${selected.has(shot.file) ? " checked" : ""}>${esc(target.title)}</label>` : `<strong>${esc(target.title)}</strong>`}
       ${badge}${scene && job.recommended.includes(shot.file) ? '<span class="scene-badge">推荐</span>' : ""}
+      ${issue ? `<span class="visual-issue ${issue.severity === "reject" ? "rejected" : ""}">${issue.severity === "reject" ? "请核对" : "提醒"} · ${esc(issue.reason)}</span>` : ""}
       <small>${esc(shot.width)} × ${esc(shot.height)}</small>${retake}</div>`).join("");
   }).join("");
   const otherActions = [
@@ -812,6 +840,7 @@ function reviewPanel(job) {
     <h2>${reviewable ? "截图审核" : "本批截图"}</h2>
     <span>${scene ? `${current.length} 张可选 · 交付 4～5 张` : `当前覆盖 ${targets.length - missing.length} / ${targets.length} 页`}</span></div>
     ${scene && reviewable ? `<p class="hint">${scene.core.length ? "至少选一张核心功能图。" : ""}推荐图已勾选，点击预览可调整。${missing.length ? "备用页可单独补拍。" : ""}</p>` : ""}
+    ${scene && reviewable && current.length ? visualSummary(job) : ""}
     ${gallery ? `<div class="gallery review-gallery">${gallery}</div>` : empty(rejected ? "本批截图已打回，可以调整计划或按原计划重拍。" : "当前尚无可用截图。")}
     ${job.screenshot_review?.note ? `<p class="hint section-gap">审核意见 · ${esc(job.screenshot_review.note)}</p>` : ""}
     ${reviewable ? `<div class="review-confirm">
@@ -824,7 +853,8 @@ function reviewPanel(job) {
 
 function jobPage(j, project) {
   const reviewing = ["attention", "review"].includes(j.state);
-  const sameJob = detail?.id === j.id && reviewing && ["attention", "review"].includes(detail.state);
+  const sameJob = detail?.id === j.id && reviewing && ["attention", "review"].includes(detail.state)
+    && detail.events?.at(-1)?.seq === j.events?.at(-1)?.seq;
   const identity = (shot) => JSON.stringify([shot.file, shot.target, shot.sha256, shot.checkpoint, shot.review_revision]);
   const prior = new Set(sameJob ? detail.shots.filter((s) => selected.has(s.file)).map(identity) : []);
   selected = new Set(j.shots.filter((s) => prior.has(identity(s))).map((s) => s.file));
@@ -1513,7 +1543,7 @@ async function showQueueResults(ids, issues = []) {
 async function action(a) {
   const [cmd, ...parts] = a.split(":");
   const key = parts.join(":");
-  if (publishing.has(detail?.id) && ["op", "screenshot-review", "deliver", "sync"].includes(cmd))
+  if (publishing.has(detail?.id) && ["op", "screenshot-review", "deliver", "sync", "recheck"].includes(cmd))
     throw Error("正在处理归档或同步，请勿重复操作。");
   if (cmd === "scanCleanup") {
     const { candidates } = await api("/api/cleanup/scan", {});
@@ -1750,14 +1780,36 @@ async function action(a) {
     }
     return;
   }
+  if (cmd === "recheck") {
+    await api(`/api/jobs/${encodeURIComponent(detail.id)}/visual-review`, { expected_event: detail.events.at(-1)?.seq });
+    await refresh();
+    toast("已安排复查，仅在推荐图不足时补拍");
+    return;
+  }
   if (cmd === "deliver") {
     const review = reviewState(detail);
     if (!review.canDeliver) throw Error("请核对本批当前目标和勾选结果");
+    const flagged = detail.shots.filter((s) => review.files.includes(s.file) &&
+      detail.visual_review?.issues?.[s.target]?.severity === "reject");
+    if (flagged.length) {
+      const job = detail;
+      dialog("核对问题图", `<p>以下画面曾被标记。确认可用后才会归档。</p>
+        <ul>${flagged.map((s) => `<li>${esc(s.title)} · ${esc(job.visual_review.issues[s.target].reason)}</li>`).join("")}</ul>
+        <div class="actions dialog-actions"><button id="reselect-shots">返回选片</button>
+        <button class="primary" id="confirm-issues">已核对，仍然选用</button></div>`);
+      $("#reselect-shots").onclick = () => modal.close();
+      $("#confirm-issues").onclick = async () => {
+        modal.close();
+        try { await deliverOrSync(job.id, false, review.files, null, flagged.map((s) => s.sha256)); }
+        catch (ex) { toast(ex.message); }
+      };
+      return;
+    }
     await deliverOrSync(detail.id, false, review.files);
   }
 }
 
-async function deliverOrSync(job, syncOnly, files, confirmation) {
+async function deliverOrSync(job, syncOnly, files, confirmation, confirmedIssues) {
   if (publishing.has(job)) return;
   publishing.add(job);
   const panel = $(".review-panel");
@@ -1769,7 +1821,7 @@ async function deliverOrSync(job, syncOnly, files, confirmation) {
   let result;
   try {
     const suffix = confirmation ? "?confirmed=" + encodeURIComponent(confirmation) : "";
-    result = await api(`/api/jobs/${encodeURIComponent(job)}/${syncOnly ? "sync" : "deliver"}${suffix}`, syncOnly ? {} : { files });
+    result = await api(`/api/jobs/${encodeURIComponent(job)}/${syncOnly ? "sync" : "deliver"}${suffix}`, syncOnly ? {} : { files, confirmed_issues: confirmedIssues });
   } catch (ex) {
     // Local archive may already have succeeded before LogoGen failed.
     await refresh().catch(() => {});

@@ -188,6 +188,7 @@ class Device:
         self.activity = meta["activity"]
         self.probe = meta.get("probe") == 1
         self.probe_dir = None
+        self.scene_pages = frozenset(meta.get("scene_pages", ())) if self.probe else frozenset()
         self.gallery = {}
         self.apk_sha = meta.get("sha256")
         self.software_rendering = False
@@ -1039,55 +1040,100 @@ class Device:
         raise PageWaitError((action.label,), blocked_by=("输入框未回读到本步演示值",))
 
     def _edit_visible_field(self, selector, action):
+        return self._probe_command(selector=selector, within=action.within, value=action.value) is True
+
+    def _probe_command(self, **command):
+        """True = dispatched, False = definitely not dispatched, None = receipt lost."""
         self.foreground()
         if self.probe_dir not in {"cache", "code_cache"}:
             return False
         token = uuid.uuid4().hex
-        # Use Android time: the host and phone can have different clock settings.
-        epoch = self.adb("shell", "date", "+%s").decode().strip()
-        if not epoch.isdecimal():
-            return False
-        data = json.dumps(dict(token=token, selector=selector, within=action.within, value=action.value,
-                               expires=(int(epoch)+6)*1000), ensure_ascii=True)
+        # Both timestamps are device-local. A navigation observation is single-use.
+        observation = command.get("tab") or command.get("page")
+        if observation:
+            expires = observation["view"] // 1000 + 3000
+        else:
+            epoch = self.adb("shell", "date", "+%s", timeout=4).decode().strip()
+            if not epoch.isdecimal():
+                return False
+            expires = (int(epoch)+6)*1000
+        data = json.dumps(dict(token=token, expires=expires, **command), ensure_ascii=True)
         script = (f"cd {self.probe_dir} && printf %s {shlex.quote(data)} > acs_edit.tmp && "
                   "mv acs_edit.tmp acs_edit.req && i=0; while [ \"$i\" -lt 50 ]; do "
                   "if [ ! -f acs_edit.req ]; then cat acs_edit.json; exit; fi; "
                   "i=$((i+1)); sleep 0.05; done")
-        raw = self.adb("shell", f"{shlex.join(self.run_as())} sh -c {shlex.quote(script)}", timeout=7)
+        try:
+            raw = self.adb("shell", f"{shlex.join(self.run_as())} sh -c {shlex.quote(script)}", timeout=7)
+        except ValueError as exc:
+            if isinstance(exc.__cause__, subprocess.TimeoutExpired):
+                return None
+            raise
         try:
             receipt = json.loads(raw)
         except ValueError:
-            return False
-        return receipt.get("token") == token and receipt.get("applied") is True
+            return None
+        if (isinstance(receipt, dict) and receipt.get("token") == token and not receipt.get("uncertain")
+                and type(receipt.get("applied")) is bool):
+            return receipt["applied"]
+        return None
 
     def select_tab(self, route):
-        """Use hit-tested Flutter identities, with exact live labels/source as fallback."""
+        """Use the live destination's callback once, or a fresh hit-tested ADB tap."""
         self.foreground()
         self.hide_keyboard()
         bar, index, count = route["bar"], route["index"], route["count"]
         material = bar in {"NavigationBar", "BottomNavigationBar"}
+        if type(index) is not int or type(count) is not int or not 2 <= count <= 8 or not 0 <= index < count:
+            raise PageWaitError(["widget:" + route["page"]])
         rows = []
+        tried_callback = False
+        dispatched = None
         for attempt in range(3):
             rows = self.flutter_labels()
             labels = [row["label"] for row in rows]
             if self.startup_blocker(labels):
                 break
             scoped = [r for r in rows if bar in r.get("owners", ())] if material else rows
-            tagged = [r for r in scoped if r.get("tab")]
+            tagged = [r for r in scoped if r.get("tab")] if material else []
             points = set()
             if tagged:
-                instances = {(r["tab"]["instance"], r["tab"]["count"]) for r in tagged}
-                if len(instances) != 1 or next(iter(instances))[1] != count:
+                if any(not isinstance(r["tab"], dict) or
+                       any(type(r["tab"].get(k)) is not int for k in ("instance", "count", "index", "selected"))
+                       for r in tagged):
                     break
+                states = {(r["tab"]["instance"], r["tab"]["count"], r["tab"]["selected"]) for r in tagged}
+                if len(states) != 1 or any(r["tab"]["count"] != count or not 0 <= r["tab"]["index"] < count or
+                                           not 0 <= r["tab"]["selected"] < count for r in tagged):
+                    break
+                if route.get("label"):
+                    # A reordered bar can have the right length but a different
+                    # destination at this index. Repeated/translated labels are not evidence.
+                    named = {r["tab"]["index"] for r in tagged if label_text(r["label"]) == label_text(route["label"])}
+                    if len(named) == 1 and index not in named:
+                        break
                 matches = [r for r in tagged if r["tab"]["index"] == index]
                 if matches:
                     row = matches[0]
-                    if row["tab"]["selected"] == index:
-                        return None
-                    points.add((row["x"], row["y"]))
+                    tab = row["tab"]
+                    if tab["selected"] == index:
+                        return dispatched
+                    if any(r["tab"].get("disabled") for r in matches):
+                        break
+                    point = row["x"], row["y"]
+                    if (not tried_callback and attempt < 2 and type(tab.get("view")) is int
+                            and getattr(self, "probe", False) and getattr(self, "probe_dir", None)):
+                        tried_callback = True
+                        command = {key: tab[key] for key in ("view", "instance", "index", "selected", "count")}
+                        receipt = self._probe_command(tab=dict(command, bar=bar))
+                        if receipt is not False:
+                            dispatched = point
+                        # A rejection requires fresh geometry. A lost receipt must
+                        # never turn a potentially successful callback into two taps.
+                        continue
+                    points.add(point)
             else:
                 if any(route["page"] in r.get("owners", ()) for r in rows):
-                    return None
+                    return dispatched
                 if route.get("source"):
                     source = self.runtime_source_ref(route["source"])
                     points = {(r["x"], r["y"]) for r in scoped if r["label"] == source}
@@ -1097,7 +1143,9 @@ class Device:
                             points = {sorted(points)[index]}
                 if len(points) != 1 and route.get("label"):
                     points = {(r["x"], r["y"]) for r in scoped if r["label"] == route["label"]}
-            if len(points) == 1:
+            if dispatched and any(route["page"] in r.get("owners", ()) for r in rows):
+                return dispatched
+            if len(points) == 1 and not dispatched:
                 point = points.pop()
                 self.foreground()
                 self.adb("shell", "input", "tap", *map(str, point))
@@ -1105,6 +1153,46 @@ class Device:
             if attempt < 2:
                 time.sleep(.3)
         raise PageWaitError(["widget:" + route["page"]], screen_labels=[r["label"] for r in rows])
+
+    def _open_named_page(self, action):
+        """Only dispatch the sole, guarded navigation action of a verified scene."""
+        target = getattr(self, "scene_target", None)
+        if (not getattr(self, "scene_mode", False) or not getattr(self, "scene_pages", None)
+                or not target or len(target.steps) != 1 or target.steps[0] is not action
+                or action.kind != "tap" or not action.before or not action.expect or action.retry_on
+                or action.anchor or action.match_index or action.reveal):
+            return None
+        markers = [m[7:] for m in target.ready_labels if m.startswith("widget:")]
+        if len(markers) != 1 or markers[0] not in self.scene_pages:
+            return None
+        page = markers[0]
+        if any(m.startswith("widget:") and m[7:] != page for m in action.expect):
+            return None
+        rows = self.flutter_labels()
+        if (not rows or self.startup_blocker([r["label"] for r in rows])
+                or any(r.get("inputFocus") or page in r.get("owners", ()) for r in rows)):
+            return None
+        source = self.runtime_source_ref(action.source_ref) if action.source_ref else None
+        choices = {}
+        for row in rows:
+            ref = row.get("page")
+            if (not isinstance(ref, dict) or ref.get("widget") != page
+                    or type(ref.get("instance")) is not int or type(ref.get("view")) is not int
+                    or not isinstance(ref.get("source"), str) or not ref["source"].startswith("source:lib/")
+                    or source and ref["source"] != source
+                    or action.stable_ref and row["label"] != action.stable_ref
+                    or action.within and action.within not in row.get("owners", ())):
+                continue
+            choices[ref["source"], ref["instance"]] = row
+        if len(choices) != 1:
+            return None
+        row = next(iter(choices.values()))
+        ref = {k: row["page"][k] for k in ("source", "instance", "view", "widget")}
+        if self._probe_command(page=ref) is False:
+            return None
+        # A missing acknowledgement can mean the app navigated. Let _capture_step
+        # validate the required destination; never issue a second action here.
+        return row["x"], row["y"]
 
     def step(self, action):
         self.keyboard_guard_intervened = False
@@ -1133,6 +1221,8 @@ class Device:
         elif action.kind == "back":
             self.adb("shell", "input", "keyevent", "4")
         else:
+            if point := self._open_named_page(action):
+                return point
             options = dict(editable=action.kind == "fill", match_index=action.match_index, within=action.within)
             selector = action.stable_ref or action.source_ref or action.label
             if not action.stable_ref and action.anchor:

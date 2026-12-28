@@ -119,6 +119,11 @@ def _delivery_failure(event):
 
 
 def _detail(event):
+    if event["stage"] == "review" and event["state"] == "attention":
+        counts = re.fullmatch(r"已保留 (\d+) 张实拍，推荐 (\d+) 张，请核对标记画面、补拍或重新检查", event["message"] or "")
+        if counts:
+            return (f"已保留 {counts[1]} 张实拍，推荐 {counts[2]} 张。"
+                    "请在工作站核对标记画面，或点击「复查并按需补拍」。")
     if event["state"] == "review":
         return "已完成截图采集，请在工作站核对并选择交付截图。"
     if event["state"] == "delivered":

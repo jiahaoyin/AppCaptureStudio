@@ -368,6 +368,8 @@ def produce(config, bundle, report):
         patch = capture_source_patch(config, source_patch(config))
         inputs = [config["root"],config["source"],config["commit"],str(flutter),version,WRAPPER,adapter,
                   FLUTTER_BUILD_COMPATIBILITY, bool(config.get("gallery")), layout]
+        if config.get("scene_mode"):
+            inputs.append("verified-named-pages-v1")
         if patch:
             inputs.append(patch.signature)
         cache_key = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
@@ -455,6 +457,12 @@ def produce(config, bundle, report):
                     write_source(child(workspace, name), content)
                 for name, content in files.items():
                     child(workspace, name).write_bytes(content)
+                route_spec, scene_pages = "", []
+                if config.get("scene_mode"):
+                    from .scene_routes import for_build
+                    route_spec, scene_pages = for_build(workspace)
+                    if scene_pages:
+                        report(f"已核实 {len(scene_pages)} 个无参业务页面的导航回调")
                 report("正在构建 Flutter Debug APK")
                 log = bundle.parent / "build.log"
                 with log.open("ab") as stream:
@@ -469,6 +477,8 @@ def produce(config, bundle, report):
                     options = dict(cwd=workspace, stdout=stream, stderr=subprocess.STDOUT, env=env,
                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                     args = [str(flutter), "build", "apk", "--debug", "--target", ENTRY]
+                    if route_spec:
+                        args.append("--dart-define=ACS_NAMED_PAGES=" + route_spec)
                     if patch:
                         flags = {item.dart_define for item in (patch, *patch.additional) if item.dart_define}
                         if any(item.startup_strategy for item in (patch, *patch.additional)):
@@ -502,6 +512,8 @@ def produce(config, bundle, report):
                           build_inputs=cache_key,
                           probe_signature=PROBE_SIGNATURE, build_compatibility=FLUTTER_BUILD_COMPATIBILITY,
                           page_size=alignment, **metadata)
+            if scene_pages:
+                result["scene_pages"] = scene_pages
             if patch:
                 result["capture_source_patch"] = patch.signature
                 result["startup_overlays"] = [{"path": item.path, "strategy": item.startup_strategy}

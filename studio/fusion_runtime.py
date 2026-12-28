@@ -227,10 +227,14 @@ def execute(request):
     body = {
         'model': route['model'],
         'messages': messages,
-        'max_tokens': 512 if request['operation'] == 'rank_scenes' else ANALYSIS_MAX_TOKENS,
+        'max_tokens': 1536 if request['operation'] == 'rank_scenes' else ANALYSIS_MAX_TOKENS,
         'reasoning_effort': ANALYSIS_REASONING_EFFORT,
         'stream': False,
     }
+    if request["operation"] == "rank_scenes":
+        # Short structured visual decisions only. Avoid asking vision endpoints
+        # for a long reasoning trace or a non-portable reasoning setting.
+        body.pop("reasoning_effort", None)
     if not chat:
         body["response_format"] = {"type": "json_object"}
     if tools:
@@ -240,7 +244,7 @@ def execute(request):
     if 'deepseek' in route['model'].lower():
         if request.get("direct_output") and not tools and not chat:
             body["thinking"] = {"type": "disabled"}
-            body.pop("reasoning_effort")
+            body.pop("reasoning_effort", None)
         else:
             body["thinking"] = {"type": "enabled"}
     headers = {'Authorization':'Bearer '+route['api_key']}
@@ -296,7 +300,7 @@ def execute(request):
         usage["cached_prompt_tokens"] = cached
     finish_reason = choice.get('finish_reason')
     if finish_reason == 'length':
-        raise ValueError(f'模型输出已截断（结束原因 length，请求上限 {ANALYSIS_MAX_TOKENS} tokens）')
+        raise ValueError(f'模型输出已截断（结束原因 length，请求上限 {body["max_tokens"]} tokens）')
     content = (message.get('content') or '').strip()
     completion = {"text": content, "model": route["model"], "finish_reason": finish_reason, "usage": usage}
     calls = message.get("tool_calls")

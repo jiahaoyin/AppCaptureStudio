@@ -90,23 +90,6 @@ class SceneRules(unittest.TestCase):
         self.assertFalse(scenes.valid_selection(policy, pool, [*choice[:3], dict(choice[3], sha256="5")]))
         self.assertFalse(scenes.valid_selection(None, pool, choice))
 
-    def test_ranking_rejects_invented_ids_and_survives_timeout(self):
-        with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory)
-            (base / "raw").mkdir()
-            shots = [dict(target=f"s{i}", file=f"s{i}.png") for i in range(6)]
-            for i, row in enumerate(shots):
-                Image.new("RGB", (100, 200), (i*40, 30, 30)).save(base / "raw" / row["file"])
-            with patch.object(fusion, "owner_call", side_effect=[
-                    {"result": {"order": [8]}}, ValueError("timeout"), {"result": {"order": [4, 1, 2, 3, 5, 6]}}
-            ]) as rank:
-                analysis = {"model": "fixture", "model_route_fingerprint": "abc"}
-                local = scenes.rank(base, shots, {})
-                self.assertEqual(scenes.rank(base, shots, analysis), local)
-                self.assertEqual(scenes.rank(base, shots, analysis), local)
-                self.assertEqual(scenes.rank(base, shots, analysis)[0], "s3")
-                self.assertEqual(rank.call_count, 3)
-
 
 class ScenePipeline(unittest.TestCase):
     def setUp(self):
@@ -122,6 +105,7 @@ class ScenePipeline(unittest.TestCase):
         record = {"feishu_record_id": "r", "app_name": "Fixture", "package_name": "com.test.app"}
         platform = dict(source=str(root), sdk=str(root), document={"text": "Explore"}, record=record)
         self.enterContext(patch.object(fusion, "context", return_value=platform))
+        self.enterContext(patch.object(fusion, "channels", return_value=[]))
         self.enterContext(patch.object(fusion, "image_routes", return_value={"active": None}))
         self.enterContext(patch.object(flow, "flutter_path", return_value=root / "bin/flutter"))
         self.enterContext(patch("studio.avd.device_targets", return_value=["fixture"]))
@@ -208,6 +192,39 @@ class ScenePipeline(unittest.TestCase):
             (self.base / "delivery" / detail["shots"][0]["archived_path"]).write_bytes(b"drift")
             with self.assertRaises(ValueError):
                 server.sync_delivery(self.key)
+
+    def test_visual_rejection_zoom_and_spare_are_rechecked_with_real_target_mapping(self):
+        # The initial run loses tab-1, leaving five nonconsecutive targets.
+        # Two are visibly defective. The spare becomes available on the next attempt.
+        problems = [dict(index=2, kind="loading", severity="reject", reason="仍有加载占位"),
+                    dict(index=4, kind="overlay", severity="reject", reason="键盘遮挡")]
+        calls = []
+
+        def inspect(request, **kwargs):
+            self.assertEqual(request["operation"], "rank_scenes")
+            pages = json.loads(request["messages"][1]["content"][0]["text"])["pages"]
+            indices = [p["index"] for p in pages]
+            calls.append(indices)
+            self.bad.clear()
+            # Last pass misses the old defects. Confirmed issues must remain
+            # attached to the original files even though both indices shifted.
+            return {"result": {"order": indices, "issues": problems if len(calls) <= 2 else []}}
+
+        channel = dict(ready=True, key="STYLE_ANALYZER", model="fixture", route_fingerprint="fixture")
+        with patch.object(fusion, "channels", return_value=[channel]), patch.object(fusion, "owner_call", side_effect=inspect):
+            flow.process(self.job)
+        self.assertEqual(calls, [[1, 2, 3, 4, 5], [2, 4], [1, 2, 3, 4, 5, 6]])
+        report = read(self.base / "visual-review.json")
+        self.assertEqual(report["calls"], 3)
+        self.assertEqual(set(report["issues"]), {"tab-2", "tab-4"})
+        self.assertEqual(report["history"], [dict(action="spare", targets=["tab-1"], outcome="accepted")])
+        self.analyze.assert_not_called()
+        detail = server.job_detail(self.key)
+        self.assertEqual(detail["state"], "review")
+        self.assertTrue(detail["delivery_eligible"])
+        self.assertEqual(detail["recommended"], [f"tab-{i}_demo.png" for i in (0, 1, 3, 5)])
+        flow.deliver(self.key, detail["recommended"])
+        self.assertEqual(server.job_detail(self.key)["state"], "delivered")
 
     def test_retake_reaches_only_requested_tab(self):
         flow.process(self.job)
