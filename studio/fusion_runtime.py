@@ -1,6 +1,7 @@
 """Runs in the local LogoGen interpreter so credentials stay with their owner."""
 import hashlib
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -98,6 +99,14 @@ def check_billing_error(response):
     code = str(error.get("code") or error.get("type") or "").lower()
     if code in {"insufficient_quota", "billing_hard_limit_reached"}:
         raise ValueError("平台模型计费余额不足，请核对渠道")
+
+
+def _http_attempt(operation):
+    """Count gateway attempts, including transport retries, without logging any payload."""
+    path = os.environ.get("APPCAPTURE_HTTP_ATTEMPTS")
+    if path and operation in {"analyze", "rank_scenes"}:
+        with open(path, "a", encoding="ascii") as stream:
+            stream.write(operation + "\n")
 
 
 def execute(request):
@@ -258,6 +267,7 @@ def execute(request):
                 print(json.dumps({"delta": delta}, ensure_ascii=True), flush=True)
 
         try:
+            _http_attempt(request["operation"])
             with httpx.stream("POST", chat_completions_url(route["api_base"]), json=body, headers=headers,
                               timeout=ANALYSIS_REQUEST_TIMEOUT) as stream:
                 stream_started = True
@@ -280,6 +290,7 @@ def execute(request):
         body["stream"] = False
     for i in range(2 if result is None else 0):
         try:
+            _http_attempt(request["operation"])
             r = httpx.post(chat_completions_url(route['api_base']),json=body,headers=headers,timeout=ANALYSIS_REQUEST_TIMEOUT)
         except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
             if i == 0: continue

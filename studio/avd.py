@@ -137,8 +137,12 @@ def free_port(connected, preferred=None):
 def booted(serial):
     adb=[tool('adb'),'-s',serial,'shell']
     try:
-        return (run([*adb,'getprop','sys.boot_completed'],timeout=5).strip()==b'1' and
-                b'package:' in run([*adb,'pm','path','android'],timeout=6))
+        # A software AVD can publish sys.boot_completed before PackageManager
+        # is responsive. Keep both checks but only pay for one shell startup.
+        reply = run([*adb, 'getprop sys.boot_completed && pm path android'], timeout=25)
+        lines = reply.strip().splitlines()
+        return bool(lines and lines[0].strip() == b'1' and
+                    any(line.startswith(b'package:/') for line in lines[1:]))
     except ValueError:return False
 
 

@@ -24,7 +24,8 @@ scene_catalog 是当前应用实际可用的可选场景入口和存储字段。
 页面 evidence 填能力的 source，ready 必须含 widget:实际页面类名，补充可见内容标记。页面参数有 choices 时选候选 id，缺省可使用已有样例；否则按 schema 提供类型正确的演示对象。记录符合 fields 和 required，DateTime 用 ISO 字符串。
 页面参数可用 {"$record":"记录名"} 引用整条样例，用 {"$record":"记录名","field":"title"} 引用本批 values 中显式提供的字段，不猜测自增编号，同一实体的详情和列表保持一致。没有可靠来源时省略，不能提供 Dart、SQL、文件路径、账户、权限、支付或认证信息。样例应与应用主题、语言一致。无需准备时可省略 scene_context。"""
 REPAIR_PROMPT = """
-仅当失败为演示数据不足时可修订 injection.scene_context。保留其他页面参数和原样例，按 scene_catalog 补充缺少的记录或修正问题页参数。仅修改路径时省略 injection。"""
+仅当失败为演示数据不足时可修订 injection.scene_context。保留其他页面参数和原样例，按 scene_catalog 补充缺少的记录或修正问题页参数。仅修改路径时省略 injection。
+若只补场景数据，recipe_patch 提交空对象，injection 中仅填写 scene_context。省略的资源和首选项会沿用。"""
 
 
 def _hash(value):
@@ -231,13 +232,19 @@ def normalize(config, recipe, injection, available, warnings, previous=None, obs
             if isinstance(key, str) and counts[key] == 1 and (key not in records or records[key]["id"] == row["id"]):
                 records[key] = row
         raw = {k: list(v.values()) for k, v in (("pages", prior), ("records", records)) if v}
-    accepted, _ = compile_context(config, recipe, raw, auto=not observation, available=available)
+    accepted, modules = compile_context(config, recipe, raw, auto=not observation, available=available)
     if observation and previous:
         # A mistyped field can invalidate its whole storage group. Keep the
         # last verified inputs, rather than silently losing dependent samples.
         if any({e[key] for e in previous.get(kind, [])} - {e[key] for e in accepted.get(kind, [])}
                for kind, key in (("pages", "target"), ("records", "key"))):
             accepted = previous
+        elif accepted != previous:
+            # Spelling out a default or changing a local alias must not spend
+            # a device replay when it generates exactly the same Dart.
+            _, prior_modules = compile_context(config, recipe, previous, available=available)
+            if modules == prior_modules:
+                accepted = previous
     if raw and accepted != raw:
         validation_note(warnings, "scene_context", "已按源码核对可用场景和样例，无法绑定的页面保留原操作")
     if accepted:

@@ -36,6 +36,22 @@ def proof():
 
 
 class CompilerTests(TestCase):
+    def test_misplaced_core_hint_cannot_reset_targets_or_hide_invalid_actions(self):
+        raw = sample()
+        raw["recipe"]["core_targets"] = ["page-2", "missing", "page-2", {"id": "page-1"}]
+        original = deepcopy(raw)
+        warnings = []
+        recipe, _, _ = planning.validate_plan(raw, proof(), "none", strict_source=True, scene_mode=True,
+                                              warnings=warnings)
+        self.assertEqual(planning._scene_core_targets(raw, recipe), ["page-2"])
+        self.assertTrue(any(w["rule"] == "core_targets" for w in warnings))
+        self.assertEqual(raw, original)
+        raw["core_targets"] = ["page-0"]
+        self.assertEqual(planning._scene_core_targets(raw, recipe), ["page-0"])
+        raw["recipe"]["targets"][1]["steps"][0]["unverified"] = True
+        with self.assertRaisesRegex(ValueError, "unverified"):
+            planning.validate_plan(raw, proof(), "none", strict_source=True, scene_mode=True)
+
     def compile(self, raw, evidence=None, backend="none"):
         return planning.validate_plan(raw, evidence or proof(), backend, strict_source=True)
 

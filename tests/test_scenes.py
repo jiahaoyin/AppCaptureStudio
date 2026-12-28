@@ -32,6 +32,102 @@ NAMES = ("Explore", "Collections", "Editor", "Statistics", "Results", "Journal",
 
 
 class SceneRules(unittest.TestCase):
+    def test_avd_cold_start_waits_for_real_window_only_while_target_is_drawing(self):
+        device = capture.Device.__new__(capture.Device)
+        device.cmd = ["adb", "-s", "emulator-5580"]
+        device.scene_mode = True
+        device.package = "org.example"
+        pending = b"mCurrentFocus=null\nmFocusedApp=ActivityRecord{a1 u0 org.example/.Main t7}"
+        device.adb = Mock(side_effect=[pending, pending, b"mCurrentFocus=Window{b2 u0 org.example/.Main}"])
+        with patch.object(capture.time, "monotonic", side_effect=[0, 13, 65]), patch.object(capture.time, "sleep"):
+            device.wait_for_foreground()
+        self.assertEqual(device.adb.call_count, 3)
+        for focus, elapsed in [(("", device.package), 151), (("", "other.app"), 13), (("foreign", device.package), 13)]:
+            device.window_focus = Mock(return_value=focus)
+            with patch.object(capture.time, "monotonic", side_effect=[0, elapsed]), self.assertRaises(capture.ForegroundLost):
+                device.wait_for_foreground()
+
+    def test_install_verification_separates_lost_transport_from_hash_mismatch(self):
+        from studio import recovery
+        device = capture.Device.__new__(capture.Device)
+        device.apk_sha = "a" * 64
+        device.installed_base = Mock(return_value="/data/app/example/base.apk")
+        for issue in ["error: closed", "adb 在 90 秒内未响应", "adb: device 'emulator-5580' not found"]:
+            device.adb = Mock(side_effect=ValueError(issue))
+            self.assertFalse(device.installed_apk_matches("unused"))
+            with self.assertRaises(ValueError) as failed:
+                device.installed_apk_matches("unused", required=True)
+            self.assertEqual(recovery.classify(failed.exception, "device")[0], "device")
+        device.adb = Mock(return_value=b"")
+        with self.assertRaisesRegex(ValueError, "完整 APK 摘要"):
+            device.installed_apk_matches("unused", required=True)
+        device.adb.return_value = b"b" * 64 + b"  /data/app/example/base.apk"
+        self.assertFalse(device.installed_apk_matches("unused", required=True))
+        device.adb.return_value = b"a" * 64 + b"  /data/app/example/base.apk"
+        self.assertTrue(device.installed_apk_matches("unused", required=True))
+
+    def test_slow_avd_still_needs_android_package_and_no_action_replay(self):
+        from studio import avd
+        with patch.object(avd, "tool", return_value="adb"), patch.object(avd, "run", side_effect=[
+            b"1\n", b"0\npackage:/system/framework/framework-res.apk\n", b"1\npackage:/system/framework/framework-res.apk\n"
+        ]) as run:
+            self.assertFalse(avd.booted("emulator-5580"))
+            self.assertFalse(avd.booted("emulator-5580"))
+            self.assertTrue(avd.booted("emulator-5580"))
+            self.assertEqual(run.call_count, 3)
+        device = capture.Device.__new__(capture.Device)
+        device.cmd = ["adb", "-s", "emulator-5580"]
+        device.scene_mode = True
+        with patch.object(capture, "run", return_value=b"0") as run, \
+                patch.object(capture.time, "monotonic", side_effect=[1, 8, 9, 9.2]):
+            device.adb("shell", "am", "get-current-user", timeout=5)
+            device.adb("shell", "run-as app cat", timeout=4)
+            self.assertGreaterEqual(run.call_args.kwargs["timeout"], 8)
+            device.adb("shell", "pm", "path", "app")
+            device.adb("shell", "run-as app cat", timeout=4)
+            self.assertEqual(run.call_args.kwargs["timeout"], 4)
+            device.adb("shell", "sha256sum", "/base.apk", timeout=10)
+            self.assertGreaterEqual(run.call_args.kwargs["timeout"], 60)
+            self.assertEqual(run.call_count, 5)
+
+    def test_labeled_controller_and_initial_index_are_tied_to_the_stack(self):
+        source = """
+        void select(int i) { controller.animateTo(i); setState(() => active = i); }
+        Widget build(BuildContext context) => Scaffold(
+          body: Stack(children: [IndexedStack(index: active, children: const [
+            FeedTab(), CalendarTab(), LibraryTab(), BrowseTab()])]),
+          bottomNavigationBar: SafeArea(child: ConvexAppBar(controller: controller,
+            items: const [TabItem(title:'Feed'), TabItem(title:'Calendar'),
+                          TabItem(title:'Library'), TabItem(title:'Browse')], onTap: select)));
+        """
+        for code in (source, source.replace("controller: controller", "initialActiveIndex: active")
+                                  .replace("onTap: select", "onTap: (int idx) { setState(() => active = idx); }")):
+            nav = {"lib/feed.dart": planning.navigation_evidence(code, [])}
+            recipe = scenes.tab_recipe(nav)
+            self.assertEqual([t.title for t in recipe.targets], ["Feed", "Calendar", "Library", "Browse"])
+            self.assertEqual(len(scenes.policy(recipe, nav, {})["roots"]), 4)
+        for bad in (source.replace("controller.animateTo", "other.animateTo"),
+                    source.replace("active = i", "other = i"), source.replace("active = i", "active = i + 1"),
+                    source.replace("BrowseTab()", "")):
+            self.assertNotIn("main_tabs", planning.navigation_evidence(bad, []))
+        guarded = source.replace("onTap: select", "onTabNotify: guard, onTap: select")
+        self.assertIsNone(scenes.tab_recipe({"lib/feed.dart": planning.navigation_evidence(guarded, [])}))
+
+    def test_library_bar_tap_is_scoped_and_rejects_competing_bars(self):
+        device = capture.Device.__new__(capture.Device)
+        device.adb, device.foreground, device.hide_keyboard = Mock(), Mock(), Mock()
+        bar = "ConvexAppBar"
+        route = dict(bar=bar, index=1, count=3, page="CalendarTab", label="Calendar", icon="icon:today")
+        rows = [dict(label="Calendar", x=10, y=80, owners=["Text"]),
+                dict(label="icon:today", x=155, y=835, owners=[bar], instances={bar: 1})]
+        device.flutter_labels = Mock(return_value=rows)
+        self.assertEqual(device.select_tab(route), (155, 835))
+        device.adb.assert_called_once_with("shell", "input", "tap", "155", "835")
+        rows.append(dict(rows[1], instances={bar: 2}))
+        with self.assertRaises(capture.PageWaitError):
+            device.select_tab(route)
+        device.adb.assert_called_once()
+
     def test_direct_tab_uses_live_identity_even_when_labels_match_or_order_is_rtl(self):
         device = capture.Device.__new__(capture.Device)
         device.adb = Mock()

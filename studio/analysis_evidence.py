@@ -359,12 +359,16 @@ class SourceFiles:
             return {"commit": self.commit, "path": path, "total_lines": 0, "text": ""}
         if start > len(lines):
             raise ValueError(f"起始行超出文件范围，共 {len(lines)} 行")
-        end = min(end or start + 39, start + 59, len(lines))
+        # A Dart handler and its controls commonly span several short reads.
+        # Bound by both lines and characters even for an explicit large range.
+        scene_source = self.config.get("scene_mode") and not repository and path.endswith(".dart")
+        default, maximum, limit = (120, 240, 12000) if scene_source else (40, 60, 6000)
+        end = min(end or start + default - 1, start + maximum - 1, len(lines))
         text = []
         chars = 0
         for number in range(start, end + 1):
             line = redact(lines[number - 1])
-            if chars + len(line) > 6000:
+            if chars + len(line) > limit:
                 end = number - 1
                 break
             text.append(f"{number:>5} | {line}")

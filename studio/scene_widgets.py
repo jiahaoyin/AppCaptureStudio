@@ -578,8 +578,16 @@ def _scenes(sources):
         classes[cls.name] = cls if cls.name not in classes else None
         if cls.base.startswith(("State<", "ConsumerState<")):
             state[cls.path, cls.base.split("<")[1][:-1]] = cls
+
+    def has_surface(c):
+        owner = state.get((c.path, c.name))
+        if c.name.endswith(("Page", "Screen", "View", "Tab")):
+            return True
+        body = owner.body if owner else c.body
+        return re.search(r"\bScaffold\s*\(", body) and not re.search(r"\b(?:bottomNavigationBar\s*:|IndexedStack\s*\()", body)
+
     pages = [c for c in declarations if c.concrete and _WIDGET.fullmatch(c.base) and classes[c.name]
-             and (c.name.endswith(("Page", "Screen", "View", "Tab")) or re.search(r"\bScaffold\s*\(", c.body))
+             and has_surface(c)
              and _safe(c.name) and _safe(c.path) and not EXCLUDED.search(c.name + "/" + c.path)]
     if not pages:
         return

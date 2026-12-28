@@ -62,6 +62,41 @@ class Bindings(TestCase):
             self.assertIn("shelf", pages)
             self.assertEqual(pages["detail"]["values"]["entry"]["score"], 23 if reason == "demo_not_ready" else 42)
 
+    def test_scene_only_patch_retains_gallery_preferences_and_other_verified_pages(self):
+        prior = dict(reason="existing", resources=[{"name": "photo.jpg", "delivery": "gallery"}],
+                     preferences=[{"key": "caption", "type": "string", "value": "Lake"}],
+                     scene_context=self.config["scene_context"])
+        observation = dict(target="detail", failure_kind="demo_not_ready")
+        updated = deepcopy(prior["scene_context"]["pages"][0])
+        updated["values"]["entry"]["score"] = 87
+        raw = {"injection": {"scene_context": {"pages": [updated]}}}
+        patch = planning.compose_device_repair(raw, self.plan.model_dump(), prior, {}, observation)
+        self.assertEqual(patch["recipe"], self.plan.model_dump())
+        data = patch["injection"]
+        context.normalize(self.config, self.plan, data, context.catalog(self.config), [], prior, observation)
+        self.assertEqual(data["resources"], prior["resources"])
+        self.assertEqual(data["preferences"], prior["preferences"])
+        self.assertEqual(data["scene_context"]["records"], prior["scene_context"]["records"])
+        self.assertEqual(data["scene_context"]["pages"], [updated, prior["scene_context"]["pages"][1]])
+        self.assertEqual(prior["scene_context"]["pages"][0]["values"]["entry"]["score"], 42)
+        self.assertFalse(flow._same_execution(self.config, self.plan.model_dump(), prior, patch))
+        for config in (dict(self.config, scene_mode=False), dict(self.config, screenshot_review={"decision": "revise"})):
+            self.assertTrue(flow._same_execution(config, self.plan.model_dump(), prior, patch))
+
+    def test_equivalent_generated_page_or_unavailable_catalog_cannot_erase_samples(self):
+        prior = {"scene_context": deepcopy(self.config["scene_context"])}
+        prior["scene_context"]["pages"][1]["values"] = {}
+        row = deepcopy(prior["scene_context"]["pages"][1])
+        row.pop("values")
+        for available in (context.catalog(self.config), {}):
+            proposed = {"scene_context": {"pages": [row]}}
+            context.normalize(self.config, self.plan, proposed, available, [], prior,
+                              {"target": row["target"], "failure_kind": "demo_not_ready"})
+            self.assertEqual(proposed, prior)
+            revised = {"recipe": dict(self.plan.model_dump(), summary="Reworded"),
+                       "injection": dict(proposed, reason="Reworded")}
+            self.assertTrue(flow._same_execution(self.config, self.plan.model_dump(), prior, revised))
+
     def test_partial_repair_cannot_drop_prior_records_or_break_other_scenes(self):
         old = {"scene_context": self.config["scene_context"]}
         record = old["scene_context"]["records"][0]
@@ -321,6 +356,54 @@ class TrailsPage extends StatelessWidget {
         detail = server.job_detail(self.key)
         flow.deliver(self.key, detail["recommended"])
         self.assertEqual(len(flow._eligible_shots(flow.get(self.key), archived=True)), 4)
+
+    def test_device_empty_scene_repair_survives_build_interruption_and_replays_changed_data(self):
+        initial = flow._prepare(self.job)
+        original_meta = initial[2]["scene_context"]["digest"]
+        old_contract = initial[0]["execution_contract"]
+        snapshot = self.device.photograph.side_effect
+
+        def fail_detail(target, folder, **kwargs):
+            if target.id == "detail":
+                raise capture.DemoNotReady(target, capture.PageWaitError(["River walk"], screen_labels=["Detail"]))
+            return snapshot(target, folder, **kwargs)
+
+        self.device.adb.return_value = b""
+        self.device.photograph.side_effect = fail_detail
+        self.assertIs(flow._capture_attempt(self.job, *initial), True)
+        self.device.photograph.side_effect = snapshot
+        marker = self.base / "device-feedback.json"
+        feedback = read(marker)
+        self.assertEqual(feedback["observation"]["failure_kind"], "demo_not_ready")
+        old = feedback["execution_injection"]
+        page = deepcopy(next(p for p in old["scene_context"]["pages"] if p["target"] == "detail"))
+        page["values"]["entry"]["score"] = 91
+        with patch.object(fusion, "owner_call", return_value={"result": {
+                "injection": {"scene_context": {"pages": [page]}}}}) as call, \
+                patch.object(flow, "produce", side_effect=OSError("interrupted build")):
+            with self.assertRaisesRegex(OSError, "interrupted build"):
+                flow._prepare(flow.get(self.key))
+            self.assertEqual(call.call_count, 1)
+        revised = read(self.base / "analysis.json")
+        self.assertEqual(read(marker)["applied_fingerprint"], revised["fingerprint"])
+        self.assertEqual(read(marker)["completed_rounds"], 0)
+        self.assertEqual(revised["recipe"], feedback["execution_recipe"])
+        self.assertNotIn("detail", revised.get("scene_bypass", []))
+        self.assertTrue(flow.archived_candidates(self.base))
+        self.device.photograph.reset_mock()
+        self.analyze.reset_mock()
+        flow.process(flow.get(self.key))
+        self.analyze.assert_not_called()
+        self.assertEqual(read(marker)["completed_rounds"], 1)
+        job = flow.get(self.key)
+        config = json.loads(job["config"])
+        _, meta, actual = flow._check_contract(config, self.base / "bundle")
+        self.assertNotEqual(meta["scene_context"]["digest"], original_meta)
+        self.assertNotEqual(config["execution_contract"]["injection_sha256"], old_contract["injection_sha256"])
+        self.assertEqual(actual["scene_context"], config["scene_context"])
+        self.assertEqual(actual["scene_context"]["pages"][0], page)
+        self.assertEqual(self.device.photograph.call_count, 4)
+        self.assertEqual(job["state"], "review")
 
     def _visual_trial(self, title):
         from PIL import Image, ImageDraw

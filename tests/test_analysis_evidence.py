@@ -144,6 +144,42 @@ class AnalysisEvidenceTests(TestCase):
         self.assertNotIn("tools", requests[2])
         self.assertIn("confirmed callback", requests[2]["messages"][-1]["content"])
 
+    def test_scene_planner_shortens_only_the_first_submission_after_source_reads(self):
+        source = Mock(config={"scene_mode": True})
+        source.call.return_value = {"path": "lib/root.dart", "text": "build"}
+        tool = {"tool_message": {"role": "assistant", "tool_calls": [
+            {"id": "read", "function": {"name": "read_source", "arguments": '{"path":"lib/root.dart"}'}}
+        ]}}
+        for repair in (False, True):
+            with patch.object(analysis_model.fusion, "owner_call", side_effect=[tool, {"result": {}}]) as call:
+                analysis_model.send("analyze", "planner", [{"role": "user", "content": "plan"}],
+                                    trace=Mock(), source=source, tool_round_limit=1, preserve_targets=repair)
+            first, last = [c.args[0] for c in call.call_args_list]
+            self.assertNotIn("direct_output", first)
+            self.assertTrue(last["stream_reply"])
+            self.assertEqual(bool(last.get("direct_output")), not repair)
+            self.assertNotIn("tools", last)
+
+    def test_gateway_failure_at_finalization_resumes_directly_at_the_same_evidence(self):
+        messages = [{"role": "user", "content": "plan"}, {"role": "tool", "content": "page evidence"}]
+        checkpoints = []
+        with patch.object(analysis_model.fusion, "owner_call", side_effect=[
+            ValueError("平台模型 HTTP 503，服务不可用"), {"result": {"recipe": {}}},
+        ]) as call:
+            with self.assertRaisesRegex(ValueError, "503"):
+                analysis_model.send("analyze", "model", messages, trace=Mock(), finalize_only=True,
+                                    checkpoint=checkpoints.append, preserve_targets=True)
+            self.assertTrue(call.call_args.args[0]["stream_reply"])
+            self.assertEqual(call.call_count, 1)
+            result = analysis_model.send("analyze", "model", messages, trace=Mock(),
+                                         resume=checkpoints[-1], preserve_targets=True)
+        self.assertEqual(result["result"], {"recipe": {}})
+        request = call.call_args.args[0]
+        self.assertTrue(request["direct_output"])
+        self.assertNotIn("tools", request)
+        self.assertIn("page evidence", request["messages"][-1]["content"])
+        self.assertIn("recipe_patch", request["messages"][-1]["content"])
+
     def test_direct_output_changes_only_the_recipe_finalization_request(self):
         route = {"model": "deepseek-v4.1-flash", "api_key": "test-key", "api_base": "https://example.invalid"}
         modules = {
@@ -332,6 +368,20 @@ class AnalysisEvidenceTests(TestCase):
         self.assertIn("evidence/source/lib/main.dart.md#L26-L60", projected["content"])
         self.assertIn("onTap: enterGame", projected["content"])
         self.assertIn("text", json.loads(tool["content"]))
+
+    def test_scene_reads_group_contiguous_dart_lines_without_expanding_file_access(self):
+        files = SourceFiles(dict(commit="c", root=Path("."), source=Path("."), scene_mode=True), {"screens": {}})
+        path = "lib/root.dart"
+        with patch.object(files, "_index", return_value=(None, {path: "id"}, [])), \
+             patch.object(files, "_load", return_value=["line"] * 500) as read:
+            self.assertEqual(files.call("read_source", dict(path=path))["end"], 120)
+            self.assertEqual(files.call("read_source", dict(path=path, start=41, end=400))["end"], 280)
+            self.assertEqual(files.call("read_source", dict(path=path, start=41, end=46))["end"], 46)
+            self.assertEqual(files.call("read_source", dict(path="repository/" + path))["end"], 40)
+            read.return_value = ["a" * 300] * 500
+            self.assertLessEqual(files.call("read_source", dict(path=path))["end"], 40)
+            with self.assertRaises(ValueError):
+                files.call("read_source", dict(path="../private.dart"))
 
     def test_git_read_is_pinned_and_scoped_and_search_finds_callback(self):
         with TemporaryDirectory() as directory:

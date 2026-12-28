@@ -160,6 +160,7 @@ def _indexed_main_tabs(source, code, pairs, containers, flutter_version):
     bars = {
         "BottomNavigationBar": ("currentIndex", "onTap", "items"),
         "NavigationBar": ("selectedIndex", "onDestinationSelected", "destinations"),
+        "ConvexAppBar": ("initialActiveIndex", "onTap", "items"),
         "CircleNavBar": ("activeIndex", "onTap", "inactiveIcons"),
         "DotNavigationBar": ("currentIndex", "onTap", "items"),
         "ResponsiveNavigationBar": ("selectedIndex", "onTabChange", "navigationBarButtons"),
@@ -175,6 +176,9 @@ def _indexed_main_tabs(source, code, pairs, containers, flutter_version):
             field = re.match(r"\s*(\w+)\s*:\s*", code[begin:end])
             if field:
                 fields[field[1]] = (begin + field.end(), end)
+        uses_controller = name == "ConvexAppBar" and index_field not in fields and "controller" in fields
+        if uses_controller:
+            index_field = "controller"
         if not {index_field, callback_field, items_field} <= fields.keys():
             continue
         index = code[slice(*fields[index_field])].strip()
@@ -191,10 +195,22 @@ def _indexed_main_tabs(source, code, pairs, containers, flutter_version):
                 parameter = re.match(rf"\(\s*({_IDENTIFIER})\s*\)", callback)
         if not re.fullmatch(rf"{_IDENTIFIER}(?:\.{_IDENTIFIER})?", index) or not parameter:
             continue
+        if uses_controller:
+            # Only infer a shared index when this same handler animates the
+            # bar's controller and writes the unmodified argument to the stack.
+            if not re.search(rf"\b{re.escape(index)}\s*\.animateTo\(\s*{parameter[1]}\s*[,)]", callback):
+                continue
+            written = set(re.findall(rf"\b({_IDENTIFIER})\s*=\s*{parameter[1]}\s*[,;)}}]", callback))
+            if len(written) != 1:
+                continue
+            index = written.pop()
         bloc_selector = name == "DotNavigationBar" and re.search(
             rf"\.read\s*<\s*{_IDENTIFIER}\s*>\(\)\s*\.select_?tab\s*\(\s*{parameter[1]}\s*\)", callback, re.I,
         )
         if not bloc_selector and not re.search(rf"\b{re.escape(index)}\s*=\s*{parameter[1]}\b", callback):
+            continue
+        if name == "ConvexAppBar" and not re.search(
+                rf"\b{re.escape(index)}\s*=\s*{parameter[1]}\s*[,;)}}]", callback):
             continue
         uses_index = rf"(?:{_IDENTIFIER}\.)?{re.escape(index)}"
         pages = re.findall(rf"\b({_IDENTIFIER})\s*\[\s*{uses_index}\s*\]", code)
@@ -236,10 +252,12 @@ def _indexed_main_tabs(source, code, pairs, containers, flutter_version):
             tab = {"bar": name, "index": tab_index, "page": destination[1]}
             if re.search(r"\b(?:Navigator|showDialog|showModalBottomSheet|launchUrl|pushNamed|signOut|delete)\b", callback):
                 tab["conditional"] = True
+            if name == "ConvexAppBar" and ("onTabNotify" in fields or re.search(r"\b(?:if|switch|return)\b", callback)):
+                tab["conditional"] = True
             if label:
                 tab["label"] = label
                 tab["indexed_navigation"] = True
-            if icon and name in {"ResponsiveNavigationBar", "DotNavigationBar"}:
+            if icon and name in {"ResponsiveNavigationBar", "DotNavigationBar", "ConvexAppBar"}:
                 tab["icon"] = icon[1]
                 tab["runtime_icon"] = _runtime_icon(icon[1], flutter_version)
                 offset = end - len(code[begin:end].lstrip())
@@ -1427,6 +1445,15 @@ def _check_markers(recipe):
                                 *(step.retry_on or ())], [], step.label or step.kind)
 
 
+def _scene_core_targets(raw, recipe):
+    """Ranking hints never introduce targets or override a top-level choice."""
+    nested = raw.get("recipe")
+    hints = raw.get("core_targets", nested.get("core_targets") if isinstance(nested, dict) else None)
+    valid = {t.id for t in recipe.targets}
+    if isinstance(hints, list):
+        return list(dict.fromkeys(key for key in hints if isinstance(key, str) and key in valid))
+
+
 def validate_plan(raw, proof, storage, *, verified_prefix=(), warnings=None, strict_source=False,
                   previous_recipe=None, prefer_populated=False, scene_mode=False, previous_roots=None):
     warnings = warnings if warnings is not None else []
@@ -1486,6 +1513,9 @@ def validate_plan(raw, proof, storage, *, verified_prefix=(), warnings=None, str
 
     validate_injection(injection, storage)
     recipe_data = raw.get("recipe")
+    if scene_mode and isinstance(recipe_data, dict) and isinstance(recipe_data.get("core_targets"), list):
+        recipe_data = {k: v for k, v in recipe_data.items() if k != "core_targets"}
+        validation_note(warnings, "core_targets", "核心目标提示已从配方移至选片配置，仅匹配已核实的目标 ID")
     field_issues = _check_executable_fields(recipe_data, injection) if strict_source else []
     if isinstance(recipe_data, dict):
         def action_data(actions):
@@ -2285,6 +2315,13 @@ def validate_route_continuity(recipe, previous_recipe=None, *, roots=None):
         raise RouteContinuityError(issues)
 
 
+def execution_inputs(injection, *, include_scenes=True):
+    """Compare executable data consistently across planning, replay and visual repair."""
+    # Keep the pre-existing visual history digest for plans without scenes.
+    scenes = (injection.get("scene_context") or []) if include_scenes else []
+    return [injection.get("resources", []), injection.get("preferences", []), scenes]
+
+
 def validate_repair_prefix(recipe, injection, previous_recipe, previous_injection, verified_prefix, *, verified_scenes=()):
     if not verified_prefix and not verified_scenes:
         return
@@ -2303,8 +2340,8 @@ def validate_repair_prefix(recipe, injection, previous_recipe, previous_injectio
             or recipe.startup_steps != previous.startup_steps or recipe.startup_patch != previous.startup_patch
             or recipe.setup_ready != previous.setup_ready or recipe.targets[:count] != targets):
         raise ValueError("已验截图的启动步骤、目标顺序、操作与就绪条件必须原样保留，只修订失败段及后续目标")
-    if any(injection.get(field, []) != previous_injection.get(field, []) for field in ("resources", "preferences", "scene_context")):
-        raise ValueError("已有通过设备验证的截图，修订导航时必须保留原演示资源和首选项")
+    if execution_inputs(injection) != execution_inputs(previous_injection):
+        raise ValueError("已有通过设备验证的截图，修订导航时必须保留原演示资源、首选项和场景数据")
 
 
 def _visual_actions(steps):
@@ -2323,7 +2360,7 @@ def validate_repair_progress(recipe, injection, previous_recipe, previous_inject
         if injection.get("preferences", []) != previous_injection.get("preferences", []):
             return
         raise ValueError("设备仍在首启页面，请修改首启源码策略或首启操作")
-    if any(injection.get(key, []) != previous_injection.get(key, []) for key in ("resources", "preferences", "scene_context")):
+    if execution_inputs(injection) != execution_inputs(previous_injection):
         return
     if observation.get("visual_feedback"):
         if _visual_actions(recipe.setup) != _visual_actions(previous.setup):
@@ -2449,6 +2486,14 @@ def compose_device_repair(raw, previous, previous_injection, previous_profile, o
     """Apply a model patch to the actual compiled route and preserve omitted frozen fields."""
     if not isinstance(raw, dict):
         return raw
+    # A scene-only edit must not silently drop existing gallery files or
+    # preferences. The merged input still passes the normal source checks.
+    data = raw.get("injection")
+    if (observation.get("failure_kind") == "demo_not_ready" and isinstance(data, dict)
+            and isinstance(data.get("scene_context"), dict)):
+        raw = {**raw, "injection": {**previous_injection, **data}}
+        if set(raw) == {"injection"}:
+            raw["recipe_patch"] = {}
     if "recipe_patch" not in raw:
         # Older models sometimes return the complete plan despite the patch
         # prompt. Its target identities and executable fields are still checked.
@@ -2525,7 +2570,7 @@ def _scope_startup_repair(raw, previous, previous_injection, observation):
     if (observation.get("target") != "setup" or not observation.get("startup_blocker")
             or observation.get("action") or observation.get("verified_prefix") or not previous.get("startup_steps")
             or not isinstance(recipe, dict) or not isinstance(injection, dict)
-            or any(injection.get(key, []) != previous_injection.get(key, []) for key in ("resources", "preferences", "scene_context"))):
+            or execution_inputs(injection) != execution_inputs(previous_injection)):
         return raw
 
     def entry_widgets(plan):
@@ -2584,8 +2629,7 @@ def _repair_contract(recipe, injection, previous, previous_injection, observatio
     arguments = (bound, injection, old.model_dump(), previous_injection, observation)
     if strict:
         if (bound.model_dump(exclude={"summary"}) == old.model_dump(exclude={"summary"})
-                and all(injection.get(key, []) == previous_injection.get(key, [])
-                        for key in ("preferences", "resources", "scene_context"))):
+                and execution_inputs(injection) == execution_inputs(previous_injection)):
             raise ValueError("回修没有改变实际执行路线或数据，不得仅修改摘要、说明或重复原配方")
         validate_repair_progress(*arguments)
     else:
@@ -2975,7 +3019,8 @@ def analyze(config,base,report):
             prefer_populated=prefer_populated, scene_mode=config.get("scene_mode", False),
             previous_roots=(config.get("scene_policy") or {}).get("roots"))
         if strict_source:
-            if config.get("scene_mode") and (available or "scene_context" in injection):
+            if config.get("scene_mode") and (available or "scene_context" in injection
+                                             or (supplied.get("previous_injection") or {}).get("scene_context")):
                 scene_context.normalize(config, recipe, injection, available, warnings,
                                         supplied.get("previous_injection"), config.get("observations"))
             else:
@@ -3238,9 +3283,8 @@ def analyze(config,base,report):
                 bypass.discard(failed)
             if bypass:
                 result["scene_bypass"] = [t.id for t in recipe.targets if t.id in bypass]
-        if config.get("scene_mode") and isinstance(raw.get("core_targets"), list):
-            result["core_targets"] = [key for key in raw["core_targets"] if isinstance(key, str)
-                                      and any(t.id == key for t in recipe.targets)]
+        if config.get("scene_mode") and (core := _scene_core_targets(raw, recipe)) is not None:
+            result["core_targets"] = core
         if project:
             result["guidance_id"] = agent_context.get("guidance_id", 0)
         conversation = {"scope": scope, "commit": config["commit"], "model": model, "route": channel.get("route_fingerprint"),

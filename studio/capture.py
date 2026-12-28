@@ -206,8 +206,18 @@ class Device:
         return ("run-as", self.package)
 
     def adb(self, *args, timeout=30):
+        emulator = getattr(self, "scene_mode", False) and re.fullmatch(r"emulator-\d+", self.cmd[-1])
+        probe = emulator and args[:2] in {("shell", "am"), ("shell", "pm"), ("shell", "dumpsys")}
+        if emulator and args[:2] == ("shell", "sha256sum"):
+            timeout = max(timeout, 90)
+        elif probe or (emulator and getattr(self, "_slow_shell", False) and args[:1] in {("shell",), ("exec-out",)}):
+            timeout = max(timeout, 20)
+        started = time.monotonic() if probe else None
         try:
-            return run([*self.cmd, *args], timeout=timeout)
+            data = run([*self.cmd, *args], timeout=timeout)
+            if started is not None:
+                self._slow_shell = time.monotonic() - started >= 1.5
+            return data
         except ValueError as exc:
             if not re.fullmatch(r"adb(?:\.exe)? 退出码 255", str(exc), re.I):
                 raise
@@ -236,7 +246,7 @@ class Device:
     def window_focus(self):
         state = self.adb("shell", "dumpsys", "window", "displays").decode(errors="replace")
         focus = re.search(r"mCurrentFocus=Window\{[^\r\n}]*?\bu\d+\s+([\w.]+)(?:/|[ }])", state)
-        if not focus:
+        if not focus and not ("mCurrentFocus=null" in state and "mFocusedApp=ActivityRecord{" in state):
             state = self.adb("shell", "dumpsys", "window").decode(errors="replace")
             focus = re.search(r"mCurrentFocus=Window\{[^\r\n}]*?\bu\d+\s+([\w.]+)(?:/|[ }])", state)
         focused_app = re.search(r"mFocusedApp=ActivityRecord\{[^\r\n}]*?\s([\w.]+)/", state)
@@ -307,20 +317,47 @@ class Device:
                 return True
         return False
 
+    def _waiting_first_frame(self):
+        """An AVD may focus the splash window minutes before Flutter draws."""
+        try:
+            text = self.adb("shell", "dumpsys", "activity", "activities", self.package,
+                            timeout=12).decode(errors="replace")
+        except (ValueError, OSError):
+            return False
+        # Match only the resumed activity's own record, never a covered task.
+        resumed = re.search(r"mResumedActivity:\s*ActivityRecord\{([^\s}]+)\s+u0\s+"
+                            + re.escape(self.package) + r"/", text)
+        if not resumed:
+            return False
+        for record in re.split(r"\* Hist #\d+: ActivityRecord\{", text)[1:]:
+            if record.startswith(resumed[1] + " "):
+                return "firstWindowDrawn=false" in record and "mVisibleRequested=true" in record
+        return False
+
     def wait_for_foreground(self):
-        deadline = time.monotonic() + 12
+        started = time.monotonic()
+        emulator = (getattr(self, "scene_mode", False) and getattr(self, "cmd", None)
+                    and re.fullmatch(r"emulator-\d+", self.cmd[-1]))
         dismissed = False
+        check_frame = emulator and getattr(self, "probe", False) and getattr(self, "_slow_shell", False)
         while True:
             observed, app = self.window_focus()
             if observed == self.package:
+                if (check_frame and app == self.package and time.monotonic() - started < 270
+                        and self._waiting_first_frame()):
+                    time.sleep(3)
+                    continue
                 return
             if observed in PERMISSION_CONTROLLERS:
                 self.resolve_permission(observed)
             if not dismissed and observed == "android" and app == self.package:
                 dismissed = self.dismiss_page_size_notice()
-            if time.monotonic() >= deadline:
+            # am start -W can time out while the requested Activity still owns
+            # the display. Restarting it now would discard first-frame work.
+            drawing = emulator and not observed and app == self.package
+            if time.monotonic() - started >= (150 if drawing else 12):
                 raise ForegroundLost(self.package, observed)
-            time.sleep(.35)
+            time.sleep(1.5 if drawing else .35)
 
     def ensure_installed(self, apk, *, force_install=False):
         reused = not force_install and self.installed_apk_matches(apk)
@@ -354,7 +391,7 @@ class Device:
             if answer.strip() != b"Success" or package in installed.splitlines():
                 raise ValueError("目标应用卸载未通过设备回读")
         self.adb("install", "--user", "0", str(apk), timeout=180)
-        if not self.installed_apk_matches(apk):
+        if not self.installed_apk_matches(apk, required=True):
             raise ValueError("干净安装后的 APK 哈希与本批构建产物不一致")
         self.adb("shell", "input", "keyevent", "KEYCODE_WAKEUP", timeout=6)
         self.adb("shell", "wm", "dismiss-keyguard", timeout=8)
@@ -495,14 +532,16 @@ class Device:
                 break
             self.adb("shell", "input", "keyevent", "4")
             time.sleep(.4)
-        fresh = bool(clean_install) or self._new_sandbox()
+        needs_storage = (getattr(self, "scene_mode", False) and self.probe
+                         and getattr(self, "scene_context", {}).get("storage"))
+        fresh = needs_storage and (bool(clean_install) or self._new_sandbox())
         if clean_install:
             self._install_clean(apk, clean_install)
             reused = False
         else:
             reused = self.ensure_installed(apk, force_install=force_install)
         self.adb("shell", "am", "force-stop", self.package)
-        if fresh and getattr(self, "scene_mode", False) and self.probe:
+        if fresh:
             self._mark_sandbox(apk)
         if media:
             private = self.run_as()
@@ -546,14 +585,20 @@ class Device:
         path = paths[0].removeprefix("package:")
         return path if re.fullmatch(r"/data/app/[A-Za-z0-9_./=~+-]+/base\.apk", path) else ""
 
-    def installed_apk_matches(self, apk):
+    def installed_apk_matches(self, apk, *, required=False):
         try:
             path = self.installed_base()
             if not path:
+                if required:
+                    raise ValueError("设备暂时不可用，未取得干净安装后的 APK 路径")
                 return False
-            digest = self.adb("shell", "sha256sum", path, timeout=10).decode().split()
+            digest = self.adb("shell", "sha256sum", path, timeout=10).decode(errors="replace").split()
         except ValueError:
+            if required:
+                raise
             return False
+        if required and (not digest or not re.fullmatch("[0-9a-f]{64}", digest[0])):
+            raise ValueError("设备暂时不可用，未取得完整 APK 摘要")
         return bool(digest and digest[0] == (self.apk_sha or sha(apk)))
 
     def capture_process_identity(self):
@@ -567,14 +612,28 @@ class Device:
         return [*lines, installed] if installed else None
 
     def flutter_labels(self):
-        paths = self.probe_dir or "code_cache cache"
+        paths = self.probe_dir if self.probe_dir in ("cache", "code_cache") else "code_cache cache"
+        slow = getattr(self, "_slow_shell", False)
+        polls, interval, timeout = (40, "0.25", 30) if slow else (30, "0.05", 4)
+        # Old Debug APKs signal completion by deleting the request, even when
+        # traversal throws. Drain an earlier request and remove its reply before
+        # asking for a fresh frame. Probe both possible cache directories in parallel.
         request = f"""
             requested=
-            for dir in {paths}; do
-                touch "$dir/acs_view.req" 2>/dev/null && requested="$requested $dir"
-            done
+            pending="{paths}"
             i=0
-            while [ "$i" -lt 30 ]; do
+            while [ "$i" -lt {polls} ]; do
+                waiting=
+                for dir in $pending; do
+                    if [ -f "$dir/acs_view.req" ] || [ -f "$dir/acs_edit.req" ]; then
+                        waiting="$waiting $dir"
+                        continue
+                    fi
+                    rm -f "$dir/acs_view.json" 2>/dev/null &&
+                        touch "$dir/acs_view.req" 2>/dev/null && requested="$requested $dir"
+                done
+                pending=$waiting
+                [ -n "$requested$pending" ] || exit 0
                 for dir in $requested; do
                     if [ ! -f "$dir/acs_view.req" ] && [ -s "$dir/acs_view.json" ]; then
                         printf '%s\\n' "$dir"
@@ -583,12 +642,12 @@ class Device:
                     fi
                 done
                 i=$((i+1))
-                sleep 0.05
+                sleep {interval}
             done
         """
         command = f"{shlex.join(self.run_as())} sh -c {shlex.quote(request)}"
         try:
-            data = self.adb("shell", command, timeout=4)
+            data = self.adb("shell", command, timeout=timeout)
         except ValueError as exc:
             unavailable = ("no such file", "permission denied", "not debuggable")
             if isinstance(exc.__cause__, subprocess.TimeoutExpired) or any(item in str(exc).lower() for item in unavailable):
@@ -785,7 +844,7 @@ class Device:
         while True:
             now = time.monotonic()
             if now >= end:
-                if not for_capture or stable_since is None or extra_observation:
+                if not (for_capture or startup) or stable_since is None or extra_observation:
                     break
                 extra_observation = True
                 end = now + 3
@@ -1239,7 +1298,9 @@ class Device:
             labels = [row["label"] for row in rows]
             if self.startup_blocker(labels):
                 break
-            scoped = [r for r in rows if bar in r.get("owners", ())] if material else rows
+            scoped = [r for r in rows if bar in r.get("owners", ())] if material or bar == "ConvexAppBar" else rows
+            if bar == "ConvexAppBar" and len({r.get("instances", {}).get(bar) for r in scoped}) > 1:
+                break
             tagged = [r for r in scoped if r.get("tab")] if material else []
             points = set()
             if tagged:
@@ -1289,6 +1350,8 @@ class Device:
                             points = {sorted(points)[index]}
                 if len(points) != 1 and route.get("label"):
                     points = {(r["x"], r["y"]) for r in scoped if r["label"] == route["label"]}
+                if not points and bar == "ConvexAppBar" and route.get("icon"):
+                    points = {(r["x"], r["y"]) for r in scoped if r["label"] == route["icon"]}
             if dispatched and any(route["page"] in r.get("owners", ()) for r in rows):
                 return dispatched
             if len(points) == 1 and not dispatched:

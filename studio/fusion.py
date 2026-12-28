@@ -52,13 +52,16 @@ def get(path, params=None, *, timeout=20):
         raise ValueError(f'LogoGen 接口 {path} 响应无法解析：{type(exc).__name__}') from None
 
 
-def owner_call(request, *, timeout=None, on_delta=None):
+def owner_call(request, *, timeout=None, on_delta=None, attempt_log=None):
     if timeout is None:
         from .fusion_runtime import ANALYSIS_REQUEST_TIMEOUT
         timeout = 2 * ANALYSIS_REQUEST_TIMEOUT + 25 if request["operation"] in {"analyze", "agent_chat"} else 345
     python=OWNER/'.venv'/('Scripts/python.exe' if os.name=='nt' else 'bin/python')
     if not python.is_file(): raise ValueError('请设置 APPCAPTURE_FUSION_ROOT 为当前 LogoGen 项目目录')
     env={**os.environ,'PYTHONIOENCODING':'utf-8'}
+    env.pop("APPCAPTURE_HTTP_ATTEMPTS", None)
+    if attempt_log is not None:
+        env["APPCAPTURE_HTTP_ATTEMPTS"] = str(attempt_log)
     command = [str(python), str(Path(__file__).with_name('fusion_runtime.py'))]
     options = dict(text=True, encoding="utf-8", cwd=OWNER, env=env,
                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))

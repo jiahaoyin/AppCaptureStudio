@@ -107,9 +107,12 @@ def policy(recipe, navigation, analysis):
                         step.source_ref == reference or step.label in (tab.get("label"), tab.get("runtime_icon")))):
                     continue
                 if not local and tab.get("bar") not in MATERIAL:
-                    continue
+                    if tab.get("bar") != "ConvexAppBar" or not tab.get("label") or step.label != tab["label"]:
+                        continue
                 roots[target.id] = dict(page=tab["page"], bar=tab.get("bar"), index=tab["index"],
                                         count=len(tabs), label=tab.get("label"), source=reference if tab.get("line") else None)
+                if tab.get("bar") == "ConvexAppBar" and tab.get("runtime_icon"):
+                    roots[target.id]["icon"] = tab["runtime_icon"]
     # A business entry with an exact widget + marker is also a safe restart
     # boundary. Never rerun setup writes or an external picker to restore it.
     entry = recipe.entry_ready or []

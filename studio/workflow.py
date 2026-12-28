@@ -793,6 +793,18 @@ def _feedback_for_plan(config, base, device, target, failure, analysis, executio
     return True
 
 
+def _same_execution(config, reference, injection, revised):
+    from .planning import execution_inputs
+
+    before = Recipe.model_validate(reference).model_dump(exclude={"summary"})
+    after = Recipe.model_validate(revised["recipe"]).model_dump(exclude={"summary"})
+    # Manual reviews deliberately disable automatic scene adapters. Dropping
+    # a previous selection in that mode is not an executable change.
+    enabled = bool(config.get("scene_mode") and not config.get("screenshot_review"))
+    return (before == after and execution_inputs(injection, include_scenes=enabled)
+            == execution_inputs(revised["injection"], include_scenes=enabled))
+
+
 def _apply_pending_repair(config, base, analysis, analyze, report, *, live_device=None):
     marker = base / "device-feedback.json"
     if not marker.is_file():
@@ -852,10 +864,7 @@ def _apply_pending_repair(config, base, analysis, analyze, report, *, live_devic
                       repair_dir, report)
     if reference.get("targets"):
         _check_target_identity(reference, revised["recipe"])
-        if (Recipe.model_validate(reference).model_dump(exclude={"summary"}) ==
-                Recipe.model_validate(revised["recipe"]).model_dump(exclude={"summary"})
-                and all(injection.get(field, []) == revised["injection"].get(field, [])
-                        for field in ("resources", "preferences"))):
+        if _same_execution(config, reference, injection, revised):
             raise ValueError("回修未改变实际执行路线或数据，拒绝重复执行")
     revision = config.get("screenshot_review", {}).get("revision")
     if revision:
@@ -1283,10 +1292,7 @@ def _prepare(job, *, trial=None):
                                        + "\n本批截图审核要求：" + review["note"]
                                        + "\n按审核意见调整目标和完整操作路线，核对受影响目标之后的步骤。"),
                                   base / "review-revisions" / review["revision"], report)
-                before = Recipe.model_validate(recipe_config).model_dump(exclude={"summary"})
-                after = Recipe.model_validate(revised["recipe"]).model_dump(exclude={"summary"})
-                if before == after and all(injection.get(key, []) == revised["injection"].get(key, [])
-                                           for key in ("preferences", "resources")):
+                if _same_execution(config, recipe_config, injection, revised):
                     raise ValueError("模型未调整截图目标、执行路线或素材，请补充审核要求或手动编辑配方")
                 revised = {**revised, "screenshot_review_revision": review["revision"]}
                 save(cached, revised)

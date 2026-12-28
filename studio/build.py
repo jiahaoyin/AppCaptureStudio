@@ -22,7 +22,7 @@ ADAPTER = "lib/appcapture_studio_adapter.dart"
 WRAPPER = Path(__file__).with_name("capture_entry.dart").read_text(encoding="utf-8")
 PROBE_SIGNATURE = hashlib.sha256(WRAPPER.encode()).hexdigest()
 DEFAULT_ADAPTER = "Future<void> prepareCapture() async {}\n"
-FLUTTER_BUILD_COMPATIBILITY = "flutter-3.29-16k-picker-v3"
+FLUTTER_BUILD_COMPATIBILITY = "flutter-3.44-theme-data-16k-picker-v4"
 # Keep the paths written by older versions so interrupted builds can still be restored.
 FLUTTER_BUILD_FILES = {
     ".fvmrc", ".fvm/fvm_config.json", "android/settings.gradle", "android/settings.gradle.kts",
@@ -90,6 +90,46 @@ def capture_picker_timeout(content):
                   lambda m: m[1] + str(max(75, int(m[2]))).encode() + m[3], content)
 
 
+def _material_theme_data(content):
+    """Migrate only old Material ThemeData values in the isolated Debug source."""
+    if b"ThemeData" not in content or b"package:flutter/material.dart" not in content:
+        return content
+    from .planning import _NON_CODE, _dart_pairs, _direct_args
+
+    # Single-byte decoding keeps the offsets valid for UTF-8 and CRLF files.
+    source = content.decode("latin1")
+    # The shared lexical mask handles flat comments. A nested Dart block
+    # comment could otherwise expose example code after its first closing tag.
+    if "/*" in source and any(m[0].startswith("/*") and "/*" in m[0][2:] for m in _NON_CODE.finditer(source)):
+        return content
+    code = _NON_CODE.sub(lambda match: " " * len(match[0]), source)
+    material = re.compile(r"""\s*(['"])package:flutter/material\.dart\1(?:\s+as\s+(\w+))?\s*;""")
+    imports = (material.match(source, m.end()) for m in re.finditer(r"\bimport\b", code))
+    prefixes = {m[2] or "" for m in imports if m}
+    if not prefixes or re.search(r"\b(?:class|typedef|mixin|enum)\s+(?:ThemeData|CardTheme|DialogTheme)\b", code):
+        return content
+    pairs = _dart_pairs(code)
+    insertions = set()
+    for call in re.finditer(r"(?<![\w$.])(?:(\w+)\.)?ThemeData(?:\.raw)?\s*\(", code):
+        if (call[1] or "") not in prefixes:
+            continue
+        for left, right in _direct_args(code, pairs, call.end() - 1):
+            arg = re.match(r"\s*(cardTheme|dialogTheme)\s*:\s*(?:const\s+)?(?:(\w+)\.)?"
+                           r"(CardTheme|DialogTheme)\s*\(", code[left:right])
+            if not arg or (arg[2] or "") not in prefixes or arg[1].casefold() != arg[3].casefold():
+                continue
+            opening = left + arg.end() - 1
+            end = pairs.get(opening)
+            if end is None or end >= right or code[end+1:right].strip():
+                continue
+            if any(re.match(r"\s*(?:child|key|data)\s*:", code[a:b]) for a, b in _direct_args(code, pairs, opening)):
+                continue
+            insertions.add(left + arg.end(3))
+    for offset in sorted(insertions, reverse=True):
+        content = content[:offset] + b"Data" + content[offset:]
+    return content
+
+
 def local_pub_environment(source):
     """Reuse a resolved local Flutter cache when the checkout already has one."""
     env = os.environ.copy()
@@ -137,7 +177,10 @@ def restore(journal):
         picker_source = replacement.get("picker_timeout") is True and name.startswith("lib/") and name.endswith(".dart")
         startup_source = replacement.get("startup") in {"splash_route", "post_frame_gate"} and name.startswith("lib/") and name.endswith(".dart")
         demo_source = (replacement.get("demo") == "builtin_samples" and name.startswith("lib/") and name.endswith(".dart"))
-        if name not in REPLACEABLE_SOURCE | FLUTTER_BUILD_FILES and not any((isar_source, picker_source, startup_source, demo_source)):
+        theme_source = (replacement.get("material_theme_data") is True and name.startswith("lib/")
+                        and name.endswith(".dart") and ".." not in name.split("/"))
+        if name not in REPLACEABLE_SOURCE | FLUTTER_BUILD_FILES and not any(
+                (isar_source, picker_source, startup_source, demo_source, theme_source)):
             raise ValueError("注入清单包含未知源码文件")
         path = child(workspace, replacement["path"])
         original = base64.b64decode(replacement["original"], validate=True)
@@ -305,10 +348,18 @@ def build_failure(log, offset):
     with log.open("rb") as stream:
         stream.seek(offset)
         output = stream.read().decode("utf-8", errors="replace")
+    # Flutter retries Gradle downloads in the same log. Only the last failed
+    # attempt describes the blocker the operator can still act on.
+    output = output.rsplit("Retrying Gradle Build:", 1)[-1]
     dart_error = re.search(r"(?m)^.*:\s+Error: .+(?:\r?\n.*){0,2}", output)
     if dart_error:
         return dart_error[0][:1300]
-    reason = output.partition("* What went wrong:")[2].partition("* Try:")[0].strip()
+    reason = output.rpartition("* What went wrong:")[2].partition("* Try:")[0].strip() if "* What went wrong:" in output else ""
+    missing = re.search(r"Failed to find target with hash string ['\"]android-(\d{2,3})['\"]", reason)
+    if missing:
+        module = re.search(r"task ':(\w+):", reason)
+        owner = module[1] if module else "当前构建"
+        return f"{owner} 需要 Android SDK Platform {missing[1]}，请在当前 SDK 中补齐 platforms;android-{missing[1]} 后重试"
     return reason[:1300] if reason else output[-1300:].strip()
 
 
@@ -445,23 +496,27 @@ def _produce(config, bundle, report, modules, context):
                 elif overlay.path in replacements:
                     raise ValueError(f"截图源码补丁与 Flutter 构建适配修改同一文件：{overlay.path}")
                 replacements[overlay.path] = (original, updated)
-            picker_files = set()
-            if config.get("gallery"):
+            picker_files, theme_files = set(), set()
+            if config.get("gallery") or requested_version == "3.44.8":
                 for candidate in (workspace / "lib").rglob("*.dart"):
                     if candidate.is_symlink():
                         continue
                     name = candidate.relative_to(workspace).as_posix()
                     original, current = replacements[name] if name in replacements else (None, candidate.read_bytes())
-                    if b"image_picker" not in current:
-                        continue
-                    adjusted = capture_picker_timeout(current)
+                    adjusted = _material_theme_data(current) if requested_version == "3.44.8" else current
+                    if adjusted != current:
+                        theme_files.add(name)
+                    if config.get("gallery") and b"image_picker" in adjusted:
+                        with_picker = capture_picker_timeout(adjusted)
+                        if with_picker != adjusted:
+                            picker_files.add(name)
+                        adjusted = with_picker
                     if adjusted != current:
                         replacements[name] = (original if original is not None else current, adjusted)
-                        picker_files.add(name)
             recovery["replacements"] = [
                 dict(path=name, original=base64.b64encode(original).decode("ascii"),
                      updated=hashlib.sha256(updated).hexdigest(), isar_16k=name in isar_updates,
-                     picker_timeout=name in picker_files,
+                     picker_timeout=name in picker_files, material_theme_data=name in theme_files,
                      demo=next((item.demo_strategy for item in (patch, *patch.additional) if item.path == name), "") if patch else "",
                      startup=next((item.startup_strategy for item in (patch, *patch.additional)
                                    if item.path == name), "") if patch else "")
@@ -469,6 +524,8 @@ def _produce(config, bundle, report, modules, context):
             ]
             save(journal, recovery)
             try:
+                if theme_files:
+                    report(f"已为 Flutter {requested_version} 临时适配 {len(theme_files)} 个文件的 Material 主题参数")
                 if patch:
                     report(f"正在启用 {config['name']} 截图专用启动")
                 report(f"正在使用 Flutter {requested_version} 构建隔离快照")
@@ -482,7 +539,6 @@ def _produce(config, bundle, report, modules, context):
                     route_spec, scene_pages = for_build(workspace)
                     if scene_pages:
                         report(f"已核实 {len(scene_pages)} 个业务页面的原生导航回调")
-                report("正在构建 Flutter Debug APK")
                 log = bundle.parent / "build.log"
                 with log.open("ab") as stream:
                     log_offset = stream.tell()

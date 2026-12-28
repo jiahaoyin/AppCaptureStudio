@@ -61,6 +61,29 @@ class DetailPage extends StatelessWidget {
 }
 """
 
+TABS = """
+class TrialShell extends StatefulWidget {
+  const TrialShell({super.key});
+  @override State<TrialShell> createState() => _TrialShellState();
+}
+
+class _TrialShellState extends State<TrialShell> {
+  int index = 0;
+  @override Widget build(BuildContext context) => Scaffold(
+    body: IndexedStack(index: index, children: const [
+      FeedPage(), Center(child: Text('History body')), Center(child: Text('Library body')),
+      Center(child: Text('Highlights body'))]),
+    bottomNavigationBar: NavigationBar(selectedIndex: index,
+      onDestinationSelected: (value) => setState(() => index = value),
+      destinations: const [
+        NavigationDestination(icon: Icon(Icons.home), label: 'Home'),
+        NavigationDestination(icon: Icon(Icons.history), label: 'History'),
+        NavigationDestination(icon: Icon(Icons.bookmark), label: 'Library'),
+        NavigationDestination(icon: Icon(Icons.star), label: 'Highlights'),
+      ]));
+}
+"""
+
 STATE = """
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
@@ -262,6 +285,25 @@ void main() {
       expect(detail.any((r) => r['host']?['ticket']==ticket && r['owners'].contains('DetailPage')), isTrue);
       await send({'revert': true, 'ticket': ticket});
       expect(find.text('Feed'), findsOneWidget);
+      // Exercise the live bar after withdrawing an overlay, using the same
+      // single-use observation and command fields as Device.select_tab.
+      var selected = 0;
+      for (final next in [1, 3, 2, 0]) {
+        final snapshot = await post('view', {}) as List;
+        final available = snapshot.where((r) => r['tab']?['index'] == next);
+        expect(available, isNotEmpty, reason: 'tab $next is unavailable');
+        final tab = available.first['tab'] as Map;
+        expect(tab['selected'], selected);
+        final result = await post('edit', {'tab': {...tab, 'bar':'NavigationBar'}, 'token': 'tab',
+            'expires': DateTime.now().millisecondsSinceEpoch + 4000}) as Map;
+        expect(result['applied'], isTrue);
+        await tester.pumpAndSettle();
+        const labels = ['Feed', 'History body', 'Library body', 'Highlights body'];
+        final visible = await post('view', {}) as List;
+        expect(visible.any((r) => r['label'] == labels[next]), isTrue);
+        expect(visible.any((r) => r['label'] == labels[selected]), isFalse);
+        selected = next;
+      }
       final rows = await post('view', {}) as List;
       final control = rows.firstWhere((r) => r['label']=='enabled:Read more');
       expect(control['page'], isA<Map>(), reason: 'missing callback on $control');
@@ -281,7 +323,7 @@ void main() {
 """
 
 
-def fixture(root, state=False):
+def fixture(root, state=False, *, tabs=False):
     (root / "lib").mkdir()
     (root / "test").mkdir()
     spec = PUBSPEC
@@ -292,7 +334,8 @@ def fixture(root, state=False):
   shared_preferences: ^2.5.2
 dev_dependencies:""")
         (root / "lib/state.dart").write_text(STATE, encoding="utf-8")
-    (root / "lib/main.dart").write_text(APP, encoding="utf-8")
+    app = APP.replace("home: FeedPage()", "home: TrialShell()") + TABS if tabs else APP
+    (root / "lib/main.dart").write_text(app, encoding="utf-8")
     (root / "pubspec.yaml").write_text(spec, encoding="utf-8")
     for cmd in [["init", "-q"], ["add", "--", "lib", "pubspec.yaml"],
                 ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "sample"]]:
@@ -318,7 +361,7 @@ def sample(config, state):
 
 
 def write_test(root, state):
-    config = sample(fixture(root, state), state)
+    config = sample(fixture(root, state, tabs=True), state)
     files, meta = scene_context.adapter(config, build.WRAPPER)
     assert set(meta["pages"]) == ({"detail", "shelf"} if state else {"detail"}), meta
     assert meta["storage"] == (["shared_preferences"] if state else []), meta

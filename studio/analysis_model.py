@@ -1,5 +1,6 @@
 """Use the configured model with scoped reads and a bounded conversation."""
 import json
+import re
 import time
 
 from . import fusion
@@ -13,8 +14,8 @@ COMPACTED_HISTORY_BUDGET = 60_000
 SOURCE_TEXT_BUDGET = 18_000
 
 
-def outbound_messages(messages):
-    remaining = SOURCE_TEXT_BUDGET
+def outbound_messages(messages, *, budget=SOURCE_TEXT_BUDGET):
+    remaining = budget
     result = messages[:]
     for index in range(len(messages) - 1, -1, -1):
         message = messages[index]
@@ -202,6 +203,7 @@ def send(operation, model, messages, *, source=None, image=None, trace, fixed_ta
     final_prompt_added = resume.get("final_prompt_added", False)
     late_read_used = resume.get("late_read_used", False)
     direct_output = resume.get("direct_output", False)
+    retry_transport = resume.get("retry_transport", False)
     chat = operation == "agent_chat"
     tool_limit = tool_round_limit or (CHAT_TOOL_ROUNDS if chat else MAX_TOOL_ROUNDS)
     # Reuse immutable Git evidence. Debug overlays and the live device can change.
@@ -234,19 +236,25 @@ def send(operation, model, messages, *, source=None, image=None, trace, fixed_ta
             trace("tool", "上下文压缩 · 900K", json.dumps(stats))
         state = {"messages": messages[:], "step": step, "tool_rounds": tool_rounds, "finalize": finalize,
                  "final_retry": final_retry, "final_prompt_added": final_prompt_added, "usage": model_usage[:],
-                 "late_read_used": late_read_used, "direct_output": direct_output}
+                 "late_read_used": late_read_used, "direct_output": direct_output, "retry_transport": retry_transport}
         if checkpoint:
             checkpoint(state)
-        outbound = outbound_messages(messages)
+        scene = isinstance(getattr(source, "config", None), dict) and source.config.get("scene_mode")
+        outbound = outbound_messages(messages, budget=36_000 if scene else SOURCE_TEXT_BUDGET)
         text_only = finalize
         if text_only:
             outbound = final_messages(outbound, closing_instruction, direct_output=direct_output)
         request = {"operation": operation, "model": model, "messages": outbound}
         if route_fingerprint:
             request["route_fingerprint"] = route_fingerprint
-        if finalize and final_retry and operation == "analyze":
+        if finalize and operation == "analyze":
             request["stream_reply"] = True
-        if direct_output:
+        # Once the scene planner has finished reading the pinned source, the
+        # gateway can submit JSON without another long chain of reasoning.
+        # Keep tool requests, live repair and validation retries independent.
+        ready_to_submit = (scene and tool_rounds > 0 and not preserve_targets
+                           and not analysis_attempt and not final_retry)
+        if direct_output or (finalize and operation == "analyze" and (retry_transport or ready_to_submit)):
             request["direct_output"] = True
         if tools and not text_only:
             request["tools"] = tools
@@ -275,6 +283,12 @@ def send(operation, model, messages, *, source=None, image=None, trace, fixed_ta
             trace("tool", f"请求回执 · {round_name}第 {step} 步 · 失败", json.dumps({
                 "seconds": round(time.monotonic() - started, 2), "error": redact(str(exc))[:300],
             }, ensure_ascii=False))
+            # Preserve the queue's retry/backoff budget. Switch only the next
+            # finalization attempt, never repeat the completed tool rounds.
+            if (checkpoint and finalize and operation == "analyze" and not direct_output
+                    and re.search(r"HTTP (?:502|503|504)\b|模型流式回复中断|模型请求未收到完整响应", str(exc))):
+                checkpoint({**state, "step": step, "retry_transport": True})
+                trace("tool", "已保存配方生成断点", "恢复时直接提交完整配方，保留已有源码证据")
             raise
         wire_message = response.get("tool_message") or response.get("returned_tool_message") or {}
         trace("tool", f"请求回执 · {round_name}第 {step} 步 · 已返回", json.dumps({

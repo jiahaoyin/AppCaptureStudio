@@ -13,6 +13,7 @@ APPROVAL_RETRY = {*DELAYS, "plan", "interrupted", "terms", "permission"}
 
 NETWORK_ERROR = re.compile(
     r"\b(?:http\s*)?(?:408|429|500|502|503|504)\b|连接失败|连接超时|请求超时|"
+    r"模型流式回复中断|模型请求未收到完整响应|"
     r"connect(?:ion)?(?:[ -]?(?:error|refused|reset|timed? ?out))|"
     r"readtimeout|name resolution|network (?:is )?unreachable|"
     r"socketexception|temporarily unavailable|econnreset|etimedout",

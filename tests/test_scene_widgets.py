@@ -299,3 +299,22 @@ class SceneWidgets(unittest.TestCase):
         """, "lib/a.dart": "class Product { Product(String name); } final item = Product('A');",
                  "lib/b.dart": "class Product { Product(String name); }"}
         self.assertEqual(discover(files), [])
+
+
+class StatefulSurfaceTests(unittest.TestCase):
+    def test_scaffold_in_associated_state_uses_the_same_safety_checks(self):
+        code = """
+        import 'package:flutter/material.dart';
+        class TripMap extends StatefulWidget {
+          const TripMap({super.key});
+          State<TripMap> createState() => _MapState();
+        }
+        class _MapState extends State<TripMap> {
+          Widget build(BuildContext context) => Scaffold(body: Text("Map"));
+        }"""
+        def pages(source):
+            return [item["page"] for item in discover({"lib/map.dart": source})]
+        self.assertEqual(pages(code), ["TripMap"])
+        self.assertFalse(pages(code.replace("body:", "bottomNavigationBar:")))
+        self.assertFalse(pages(code.replace("body:", "body: save(), other:")))
+        self.assertFalse(pages(code.replace("extends State<TripMap>", "extends State<OtherMap>")))
